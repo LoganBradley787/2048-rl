@@ -7,8 +7,10 @@ it finishes, the settings go to the .json beside it (a CSV played with other set
 and `evaluate_games.py --summary` reads them. Stop it at any time; started again with the same
 command it plays the games an interrupted run left unfinished, then goes on from the next number.
 
-Every game is recorded move by move as it is played; the ones scoring --trace-min-score or more are
-kept (game_<n>.npz in --trace-dir) once they pass a check against the rules. A game scoring
+Each thread plays --batch-size games at a time in the C engine (one search context for all of them) and
+writes their rows together. A game scoring --trace-min-score or more is then played again move by move
+(exactly the same game: it is refused if the score, max tile or move count differ) and kept
+(game_<n>.npz in --trace-dir) once it passes a check against the rules. A game scoring
 --record-score or more gets RECORD_seed<seed>_game<n>.json beside the CSV (game number, seed,
 settings, engine fingerprint, git commit, trace and its sha256), then --notify-cmd is run, then the
 game is played again and compared with its trace board by board (the result goes into the RECORD
@@ -32,6 +34,7 @@ import subprocess
 import sys
 import threading
 import time
+from itertools import islice
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -100,6 +103,9 @@ def main(argv=None) -> int:
     p.add_argument("--notify-min-score", type=int, default=0,
                    help="also notify for games scoring this or more that are not records; 0 = records only")
     p.add_argument("--summary-every", type=int, default=256, help="print throughput and a summary every n games")
+    p.add_argument("--batch-size", type=int, default=256,
+                   help="games a thread plays before their rows are written (and synced) together; a run stopped "
+                        "mid-batch plays that batch's games again on the next start")
     args = p.parse_args(argv)
 
     out, path = Path(args.out), nt.resolve_weights(args.weights)
@@ -196,42 +202,61 @@ def main(argv=None) -> int:
         write_json(name, doc)
         notify(f"record game {g}: replay check {'OK' if ok else 'FAILED'}", "2048 RECORD")
 
+    def finished(g: int, row: dict) -> None:
+        """Under the lock: one game's tallies and lines (its row is already written)."""
+        tally["n"] += 1
+        tally["session"] += 1
+        tally["sum"] += row["score"]
+        tally["best"] = max(tally["best"], (row["score"], -g))
+        tally["65536"] += row["max_tile"] >= 65536
+        tally["1M"] += row["score"] >= 1_000_000
+        tally["traced"] += row["score"] >= args.trace_min_score
+        if args.report_min_score and row["score"] >= args.report_min_score:
+            print(f"game {g}: score {row['score']:,}, max tile {row['max_tile']}, {row['moves']} moves"
+                  + (f", trace {row['trace']}" if row["trace"] else ""), flush=True)
+        if tally["session"] % max(1, args.summary_every) == 0:
+            print(summary(), flush=True)
+
     def worker() -> None:
         try:
             while not stop.is_set():
                 with lock:
-                    g = next(pending, None)
-                if g is None:
+                    ids = list(islice(pending, chunk))
+                if not ids:
                     return
-                t = time.time()
-                row = eg.play_game(net, g, args, trace_dir, args.trace_min_score)
-                row["seconds"] = round(time.time() - t, 1)
-                with lock:                             # one row per finished game, on disk at once
-                    w.writerow({"game": g, **{k: row[k] for k in eg.FIELDS if k != "game"}})
+                s = net.play_games(ids, depth=args.depth, cutoff=args.cutoff, threads=1, seed=args.seed)
+                rows = []
+                for i, g in enumerate(ids):
+                    row = {"score": int(s["scores"][i]), "max_tile": int(s["max_tiles"][i]),
+                           "moves": int(s["moves"][i]), "seconds": round(float(s["seconds"][i]), 1), "trace": None}
+                    if row["score"] >= args.trace_min_score:   # only now is the game played again with its history
+                        row["trace"] = eg.trace_game(net, g, args, trace_dir, row)
+                    rows.append((g, row))
+                with lock:                             # the batch's rows on disk at once
+                    if f.closed:
+                        return
+                    for g, row in rows:
+                        w.writerow({"game": g, **{k: row[k] for k in eg.FIELDS if k != "game"}})
                     f.flush()
                     os.fsync(f.fileno())
-                    tally["n"] += 1
-                    tally["session"] += 1
-                    tally["sum"] += row["score"]
-                    tally["best"] = max(tally["best"], (row["score"], -g))
-                    tally["65536"] += row["max_tile"] >= 65536
-                    tally["1M"] += row["score"] >= 1_000_000
-                    tally["traced"] += row["score"] >= args.trace_min_score
-                    if args.report_min_score and row["score"] >= args.report_min_score:
-                        print(f"game {g}: score {row['score']:,}, max tile {row['max_tile']}, {row['moves']} moves"
-                              + (f", trace {row['trace']}" if row["trace"] else ""), flush=True)
-                    if tally["session"] % max(1, args.summary_every) == 0:
-                        print(summary(), flush=True)
-                if row["score"] >= args.record_score:
-                    record(g, row)
-                elif args.notify_min_score and row["score"] >= args.notify_min_score:
-                    notify(f"game {g} seed {args.seed}: {row['score']:,} points, max tile {row['max_tile']}")
+                    for g, row in rows:
+                        finished(g, row)
+                for g, row in rows:
+                    if row["score"] >= args.record_score:
+                        record(g, row)
+                    elif args.notify_min_score and row["score"] >= args.notify_min_score:
+                        notify(f"game {g} seed {args.seed}: {row['score']:,} points, max tile {row['max_tile']}")
         except BaseException as e:                     # noqa: BLE001 - reported, and the hunt stops
             errors.append(e)
             stop.set()
 
+    nthreads = max(1, args.threads)
+    chunk = max(1, args.batch_size)
+    if args.games:                                     # a short run is shared out over the threads
+        todo = sum(1 for g in range(args.games) if g not in done)
+        chunk = max(1, min(chunk, -(-todo // nthreads)))
     pending = (g for it in ([first], order) for g in it)
-    threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, args.threads))]
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(nthreads)]
     for th in threads:
         th.start()
     try:
@@ -239,7 +264,7 @@ def main(argv=None) -> int:
             time.sleep(1.0)
     except KeyboardInterrupt:
         stop.set()
-        print("stopped; the games in play are lost and will be played again on the next start", flush=True)
+        print("stopped; the batches in play are lost and will be played again on the next start", flush=True)
     finally:
         with lock:
             errs = list(errors)                        # the games still in play end here; restarting plays them

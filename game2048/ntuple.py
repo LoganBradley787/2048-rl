@@ -216,6 +216,7 @@ def lib() -> ctypes.CDLL:
     L.nt_play_trace.argtypes = [vp, ctypes.c_long, i32, f64, u64, ctypes.c_long, P(u64), P(ctypes.c_int8),
                                 P(ctypes.c_long), P(i32), P(i32)]
     L.nt_play_trace.restype = i64
+    L.nt_play_games.argtypes = [vp, P(i64), ctypes.c_long, i32, f64, i32, u64, P(i64), P(i32), P(i32), P(f64)]
     L.nt_best_choose.argtypes, L.nt_best_choose.restype = [vp, u64, u64, i32, i32, P(i32), P(i32)], i32
     L.nt_choose_value.argtypes, L.nt_choose_value.restype = [vp, u64, u64, i32, i32], f64
     L.nt_play_choose.argtypes = [vp, ctypes.c_long, i32, i32, i32, u64, ctypes.c_long, ctypes.c_long,
@@ -266,6 +267,14 @@ def lib() -> ctypes.CDLL:
     L.nt_get_heur_depth.argtypes, L.nt_get_heur_depth.restype = [vp], i32
     L.nt_set_heur_from.argtypes = [vp, ctypes.c_int64]
     L.nt_get_heur_from.argtypes, L.nt_get_heur_from.restype = [vp], ctypes.c_int64
+    L.nt_set_heur_cutoff.argtypes = [vp, f64]
+    L.nt_get_heur_cutoff.argtypes, L.nt_get_heur_cutoff.restype = [vp], f64
+    L.nt_set_heur_schedule.argtypes = [vp, P(ctypes.c_int64), P(i32), P(f64), i32]
+    L.nt_set_heur_schedule.restype = i32
+    L.nt_get_heur_schedule.argtypes = [vp, P(ctypes.c_int64), P(i32), P(f64)]
+    L.nt_get_heur_schedule.restype = i32
+    L.nt_play_boards_stop.argtypes = [vp, P(u64), ctypes.c_long, i32, i32, u64, ctypes.c_int64, P(i32),
+                                      P(ctypes.c_int64), P(i32), P(ctypes.c_uint32), P(f64)]
     L.nt_heur_new_game.argtypes = [vp]
     L.nt_heur_game_sym.argtypes, L.nt_heur_game_sym.restype = [vp], i32
     L.nt_heur_score.argtypes, L.nt_heur_score.restype = [u64, u64], f64
@@ -286,6 +295,8 @@ def lib() -> ctypes.CDLL:
     L.nt_get_block_b5_first.argtypes, L.nt_get_block_b5_first.restype = [vp], i32
     L.nt_set_block_far.argtypes = [vp, i32]
     L.nt_get_block_far.argtypes, L.nt_get_block_far.restype = [vp], i32
+    L.nt_set_block_step.argtypes = [vp, f32]
+    L.nt_get_block_step.argtypes, L.nt_get_block_step.restype = [vp], f32
     L.nt_set_block_loose.argtypes = [vp, i32]
     L.nt_get_block_loose.argtypes, L.nt_get_block_loose.restype = [vp], i32
 
@@ -517,6 +528,19 @@ def snake_score(bits: int, decay: float = SNAKE_DECAY) -> float:
     decay**k, best of the 8 symmetries. A chain laid out as a snake scores highest.
     A search uses its network's decay (`NTupleNet.snake_decay`)."""
     return float(lib().nt_snake_score(*_lohi(bits), float(decay)))
+
+
+def parse_heuristic_schedule(text: str) -> list[tuple[int, int, float | None]]:
+    """"49152:3,65536:4:0.0078" -> [(49152, 3, None), (65536, 4, 0.0078)] (see NTupleNet.heuristic_schedule)."""
+    tiers = []
+    for part in (x.strip() for x in text.split(",")):
+        if not part:
+            continue
+        f = part.split(":")
+        if len(f) not in (2, 3):
+            raise ValueError(f"a tier is scale:depth or scale:depth:cutoff, not {part!r}")
+        tiers.append((int(f[0]), int(f[1]), float(f[2]) if len(f) == 3 else None))
+    return tiers
 
 
 def heuristic_score(bits: int) -> float:
@@ -946,6 +970,19 @@ class NTupleNet:
     def block_loose(self, on) -> None:
         self._lib.nt_set_block_loose(self._h, int(_flag(on)))
 
+    @property
+    def block_step(self) -> float:
+        """With `block_tier`: a reading whose best move's chance is this or less (a goal out of reach, e.g. the b6
+        anchor-11 table on boards with nothing toward a 1024 yet: ~3e-4) is read again in the next smaller loaded
+        table of the same shape and orientation (a nearer goal), and so on down, while the board fits that table's
+        caps: the first whose chance is above this plays; at a smaller table's goal the reading gives way (as any
+        reading at its goal); if none is above this, the reading plays as without it. 0 = off. Accepts a string."""
+        return float(self._lib.nt_get_block_step(self._h))
+
+    @block_step.setter
+    def block_step(self, v) -> None:
+        self._lib.nt_set_block_step(self._h, float(v))
+
     def _heur_mode(self) -> tuple[int, int]:
         prune = ctypes.c_int(0)
         mode = int(self._lib.nt_get_heur(self._h, ctypes.byref(prune)))
@@ -1033,6 +1070,43 @@ class NTupleNet:
     @heuristic_prune.setter
     def heuristic_prune(self, on) -> None:
         self._lib.nt_set_heur(self._h, self._heur_mode()[0], 2 if on == "big" else int(bool(on)))
+
+    @property
+    def heuristic_cutoff(self) -> float:
+        """With `heuristic_late`: the heuristic's probability cutoff (0 = the search's own `cutoff` argument, as
+        before). A node reached with probability below it is scored as a leaf. Any cutoff above 0 makes the
+        search remember each node's probability with its value, so play depends on nothing but the board, the
+        settings and the tiles (not on what the search tables held from earlier moves, games or threads).
+        Set it between searches."""
+        return float(self._lib.nt_get_heur_cutoff(self._h))
+
+    @heuristic_cutoff.setter
+    def heuristic_cutoff(self, value: float) -> None:
+        self._lib.nt_set_heur_cutoff(self._h, float(value))
+
+    @property
+    def heuristic_schedule(self) -> list[tuple[int, int, float | None]]:
+        """With `heuristic_late`: depth tiers, [(scale, depth, cutoff or None), ...] by scale. A late board is
+        searched at the depth (and cutoff; None = `heuristic_cutoff`) of the largest scale its tile set (see
+        `board_scale`) reaches, e.g. [(49152, 3), (65536, 4)]: depth 3 until the first 65536, then 4. Below
+        every scale: `heuristic_depth`. Accepts pairs, triples or a string "49152:3,65536:4:0.0078". [] = off
+        (the default). `depth_caps` still apply. Set it between searches."""
+        sc, dp, ct = (ctypes.c_int64 * 8)(), (ctypes.c_int32 * 8)(), (ctypes.c_double * 8)()
+        n = int(self._lib.nt_get_heur_schedule(self._h, sc, dp, ct))
+        return [(int(sc[i]), int(dp[i]), None if ct[i] < 0 else float(ct[i])) for i in range(n)]
+
+    @heuristic_schedule.setter
+    def heuristic_schedule(self, tiers) -> None:
+        tiers = parse_heuristic_schedule(tiers) if isinstance(tiers, str) else [tuple(t) for t in tiers or []]
+        n = len(tiers)
+        sc, dp, ct = (ctypes.c_int64 * max(1, n))(), (ctypes.c_int32 * max(1, n))(), (ctypes.c_double * max(1, n))()
+        for i, t in enumerate(tiers):
+            if len(t) not in (2, 3):
+                raise ValueError(f"a tier is (scale, depth) or (scale, depth, cutoff), not {t!r}")
+            sc[i], dp[i] = int(t[0]), int(t[1])
+            ct[i] = -1.0 if len(t) < 3 or t[2] is None else float(t[2])
+        if self._lib.nt_set_heur_schedule(self._h, sc, dp, ct, n) != n:
+            raise ValueError(f"bad heuristic schedule {tiers!r}: at most 8 tiers, distinct scales >= 0, depth 1..254")
 
     @property
     def deep(self) -> tuple[int, list[int]]:
@@ -1164,6 +1238,22 @@ class NTupleNet:
                                seed & 0xFFFFFFFFFFFFFFFF, scores, maxtiles, moves)
         return _stats(scores, maxtiles, moves)
 
+    def play_games(self, games, depth: int = 1, cutoff: float = 0.0, threads: int = 1, seed: int = 0) -> dict:
+        """Games numbered `games` (any numbers, in any order) of `seed`, each exactly as `play_trace` plays it,
+        on `threads` threads with one search context a thread. Returns per game, in the order given, `scores`,
+        `max_tiles`, `moves` and `seconds` (wall clock)."""
+        ids = np.ascontiguousarray(np.asarray(games, dtype=np.int64).reshape(-1))
+        n = len(ids)
+        scores, maxtiles, moves = (np.zeros(n, np.int64), np.zeros(n, np.int32), np.zeros(n, np.int32))
+        secs = np.zeros(n, np.float64)
+        if n:
+            P = ctypes.POINTER
+            self._lib.nt_play_games(self._h, ids.ctypes.data_as(P(ctypes.c_int64)), n, int(depth), float(cutoff),
+                                    int(threads), seed & 0xFFFFFFFFFFFFFFFF, scores.ctypes.data_as(P(ctypes.c_int64)),
+                                    maxtiles.ctypes.data_as(P(ctypes.c_int32)), moves.ctypes.data_as(P(ctypes.c_int32)),
+                                    secs.ctypes.data_as(P(ctypes.c_double)))
+        return {"scores": scores, "max_tiles": maxtiles, "moves": moves, "seconds": secs}
+
     def reach(self, starts, k: int = 6, depth: int = 0, threads: int = 1, seed: int = 0, families: int = 1) -> dict:
         """From each start board (bitboards or an (n, 4, 4) grid array), play until the board
         is an endgame-table position with k or more locked tiles or the game is lost, with
@@ -1183,20 +1273,29 @@ class NTupleNet:
         return {"reached": np.ctypeslib.as_array(reached)[:n].copy(), "moves": np.ctypeslib.as_array(moves)[:n].copy(),
                 "boards": boards}
 
-    def play_boards(self, starts, depth: int = 0, threads: int = 1, seed: int = 0) -> dict:
+    def play_boards(self, starts, depth: int = 0, threads: int = 1, seed: int = 0, stop_tile: int = 0,
+                    timed: bool = False) -> dict:
         """From each start board (bitboards or an (n, 4, 4) grid array), play to the end with
         this network's settings (search depth, downgrading, endgame tables). Returns per game
         `max_tile`, `score` (points from the start board on), `moves`, and `seen`: bit e set
         when a tile 2^e was on the board at some point (for milestones such as a 32768 made
-        beside a 65536)."""
+        beside a 65536). stop_tile: a game ends as soon as it holds a tile this large (0 = never;
+        one leg of the late game). timed: also `seconds`, each game's CPU time on its thread."""
         packed, n = starts if isinstance(starts, tuple) else pack_starts(starts)
         tile, moves = (ctypes.c_int32 * max(1, n))(), (ctypes.c_int32 * max(1, n))()
         score = (ctypes.c_int64 * max(1, n))()
         seen = (ctypes.c_uint32 * max(1, n))()
-        self._lib.nt_play_boards(self._h, packed, n, int(depth), threads, seed & 0xFFFFFFFFFFFFFFFF, tile, score, moves,
-                                 seen)
-        return {k: np.ctypeslib.as_array(v)[:n].copy()
-                for k, v in (("max_tile", tile), ("score", score), ("moves", moves), ("seen", seen))}
+        out = [("max_tile", tile), ("score", score), ("moves", moves), ("seen", seen)]
+        if stop_tile or timed:
+            secs = (ctypes.c_double * max(1, n))()
+            self._lib.nt_play_boards_stop(self._h, packed, n, int(depth), threads, seed & 0xFFFFFFFFFFFFFFFF,
+                                          int(stop_tile), tile, score, moves, seen, secs if timed else None)
+            if timed:
+                out.append(("seconds", secs))
+        else:
+            self._lib.nt_play_boards(self._h, packed, n, int(depth), threads, seed & 0xFFFFFFFFFFFFFFFF, tile, score,
+                                     moves, seen)
+        return {k: np.ctypeslib.as_array(v)[:n].copy() for k, v in out}
 
     def play_trace(self, game: int, depth: int = 1, cutoff: float = 0.0, seed: int = 0,
                    max_boards: int = 200_000) -> dict:

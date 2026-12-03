@@ -13,6 +13,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/mman.h>
 #if defined(__AVX2__) && defined(__BMI2__)
 #include <immintrin.h>
@@ -179,10 +180,14 @@ static inline uint64_t game_seed(uint64_t seed, long g) {
 
 /* --------------------------------------------------------------- network --- */
 
+#define HEUR_SCHED_MAX 8
+
 typedef struct {
     board_t key;
     double val;
     uint8_t depth;
+    float prob;              /* heuristic search with a probability cutoff: the (rounded) probability searched at;
+                              * fits in the padding, the entry stays 32 bytes */
 } tt_entry_t;
 
 typedef struct search_ctx {
@@ -239,6 +244,11 @@ typedef struct net {
     int heur_prune;          /* ... with his pruning and loss value (see heur_best) */
     int heur_depth;          /* ... at this depth instead of the game's (0 = the game's; depth caps still apply) */
     int64_t heur_from;       /* ... from boards whose tile set (board_scale) is at least this (0 = HEUR_FROM) */
+    double heur_cutoff;      /* ... with this probability cutoff (0 = the search's own; see heur_chance) */
+    int heur_sched_n;        /* ... tiers: from tile set heur_sched_scale[i] (ascending) on, depth heur_sched_depth[i] */
+    int64_t heur_sched_scale[HEUR_SCHED_MAX];
+    int heur_sched_depth[HEUR_SCHED_MAX];
+    double heur_sched_cutoff[HEUR_SCHED_MAX];   /* ... and this cutoff (< 0 = heur_cutoff's) */
     int block_tier;          /* block-tier tables (nt_block_load) play boards no ladder table holds (0 = off) */
     int64_t block_from;      /* ... whose tile set (board_scale) is at least this (0 = every board) */
     float block_min[2];      /* ... a reading of shape sh (0 b6, 1 b5) plays only if its best chance is above this */
@@ -247,6 +257,8 @@ typedef struct net {
                               * b6 reading's (b5 needs r1c2 below its table, r1c2 >= the b6 anchor) */
     int block_far;           /* ... 1: a b6 block reads the largest table that soundly holds it (see blk_reach);
                               * 2: as 1, but only while it fits its own anchor's caps and is not at its goal */
+    float block_step;        /* ... a reading whose best chance is at most this (> 0) is read in the next smaller loaded
+                              * table instead (same shape and orientation, a nearer goal), while it fits the caps */
     int block_loose;         /* ... 1: a b6 block may have r0c2 below r1c2 (not equal, and at least the anchor so
                               * that r0c3, cap anchor-1, cannot merge into it): macroxue's big build's rule */
     int64_t stop_scale;      /* training: a game ends at the first afterstate whose tile set (board_scale) is at least
@@ -1629,7 +1641,9 @@ static int eg_choose(board_t board, int kmin, int *held_out) {
  * b5, then the first orientation) plays its best move, the move made on the real board; if no move has a chance
  * above the shape's block_min (default 0) the next reading is tried, then the network search. Chances are never
  * compared across readings. Options (net_t, all off by default): block_min per shape; block_b5_first (every b5
- * reading first, then b6; by anchor within a shape); block_far (blk_reach).
+ * reading first, then b6; by anchor within a shape); block_far (blk_reach); block_step (a reading whose best chance
+ * is at most this is read in the next smaller loaded table, while the board fits its caps: b6 a11 on boards with
+ * nothing toward a 1024 has chance ~3e-4 and plays for it; stage-F games then died in ~100 moves, 0 of 6,556).
  * Formats (block_build.c): u16 tables hold values, the best move is found over the afterstates (blk_after); mv8
  * tables (1 byte) hold each position's best move and a 6-bit value, read once a reading: the same moves as the
  * u16 table's (up to the order among equal chances), the value only for block_min. */
@@ -1741,6 +1755,37 @@ static int blk_table(int sh, int a) {                      /* the largest loaded
     return 0;
 }
 
+/* The best move of reading (shape sh, orientation s) in table a on the real board (c its cells), its chance in
+ * *v (0 and -1 if no move keeps the block and the caps) */
+static int blk_best(board_t board, const uint8_t *c, int sh, int s, int a, float *v) {
+    int best_dir = -1;
+    float best_v = 0.0f;
+    if (blk_fmt[sh][a]) {                                        /* mv8: the stored move, made on the real board */
+        uint8_t o[16];
+        for (int i = 0; i < 16; i++) o[i] = c[sym_cell(i, s)];
+        uint8_t e = ((const uint8_t *)blk_map[sh][a])[blk_index(sh, a, o)];
+        int r, d = blk_real_dir(e & 3, s);
+        if (e >> 2 && do_move(board, d, &r) != board) { best_dir = d; best_v = blk_value6(e >> 2); }
+    }
+    for (int d = 0; d < 4 && !blk_fmt[sh][a]; d++) {             /* u16: each move, made on the real board */
+        int r;
+        board_t after = do_move(board, d, &r);
+        if (after == board) continue;
+        uint8_t t[16];
+        for (int i = 0; i < 16; i++) t[i] = (uint8_t)cell(after, sym_cell(i, s));
+        int ok = 1;
+        for (int i = 0; i < blk_nblock[sh] && ok; i++) {
+            int b = blk_block[sh][i];
+            if (t[b] != c[sym_cell(b, s)]) ok = 0;              /* the block stays where it is */
+        }
+        if (!ok || !blk_fits(sh, t, a)) continue;
+        float w = blk_goal(sh, t, a) ? 1.0f : blk_after(sh, a, t);
+        if (w > best_v) { best_v = w; best_dir = d; }
+    }
+    *v = best_v;
+    return best_dir;
+}
+
 static int blk_choose(const net_t *n, board_t board) {
     uint8_t c[16];
     for (int i = 0; i < 16; i++) c[i] = (uint8_t)cell(board, i);
@@ -1759,29 +1804,18 @@ static int blk_choose(const net_t *n, board_t board) {
     }
     for (int q = 0; q < nc; q++) {
         int a = BLK_AMAX - ((key[q] >> 8) & 15), sh = (key[q] >> 4) & 15, s = key[q] & 15;
-        int best_dir = -1;
-        float best_v = 0.0f;
-        if (blk_fmt[sh][a]) {                                    /* mv8: the stored move, made on the real board */
+        float best_v;
+        int best_dir = blk_best(board, c, sh, s, a, &best_v);
+        if (n->block_step > 0.0f && best_v <= n->block_step) {   /* a hopeless goal: a nearer one, same reading */
             uint8_t o[16];
             for (int i = 0; i < 16; i++) o[i] = c[sym_cell(i, s)];
-            uint8_t e = ((const uint8_t *)blk_map[sh][a])[blk_index(sh, a, o)];
-            int r, d = blk_real_dir(e & 3, s);
-            if (e >> 2 && do_move(board, d, &r) != board) { best_dir = d; best_v = blk_value6(e >> 2); }
-        }
-        for (int d = 0; d < 4 && !blk_fmt[sh][a]; d++) {         /* u16: each move, made on the real board */
-            int r;
-            board_t after = do_move(board, d, &r);
-            if (after == board) continue;
-            uint8_t t[16];
-            for (int i = 0; i < 16; i++) t[i] = (uint8_t)cell(after, sym_cell(i, s));
-            int ok = 1;
-            for (int i = 0; i < blk_nblock[sh] && ok; i++) {
-                int b = blk_block[sh][i];
-                if (t[b] != c[sym_cell(b, s)]) ok = 0;          /* the block stays where it is */
+            for (int b = blk_table(sh, a - 1); b; b = blk_table(sh, b - 1)) {
+                if (!blk_fits(sh, o, b)) break;                   /* caps only shrink below */
+                if (blk_goal(sh, o, b)) { best_dir = -1; break; } /* at the nearer goal: the reading gives way */
+                float v;
+                int d = blk_best(board, c, sh, s, b, &v);
+                if (d >= 0 && v > n->block_step) { best_dir = d; best_v = v; break; }
             }
-            if (!ok || !blk_fits(sh, t, a)) continue;
-            float v = blk_goal(sh, t, a) ? 1.0f : blk_after(sh, a, t);
-            if (v > best_v) { best_v = v; best_dir = d; }
         }
         if (best_dir >= 0 && best_v > n->block_min[sh]) {
             __atomic_fetch_add(&blk_count, 1, __ATOMIC_RELAXED);
@@ -1867,7 +1901,15 @@ typedef struct {
     int every, cap;
     uint64_t *tr, *entry;
     int32_t *tr_n, *entry_mv, *rung4_mv;
+    int stop_exp;                 /* nt_play_boards_stop: a game ends once it holds a tile 2^stop_exp (0 = never) */
+    double *secs;                 /* ... and each game's CPU time on its thread, in seconds (or NULL) */
 } from_job_t;
+
+static double thread_seconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+}
 
 static int rungs_in_place(board_t b) {                      /* the snake's rungs in place, best orientation */
     uint8_t c[16], o[16], real[16];
@@ -1891,9 +1933,11 @@ static void *from_worker(void *arg) {
         int32_t kept = 0, emv = -1, r4 = -1;
         unsigned plain = 0;
         for (int f = 0; f < eg_nfam; f++) if (!eg_lift[f] && !eg_wob[f]) plain |= 1u << f;
+        double t0 = j->secs ? thread_seconds() : 0.0;
         ctx_new_game(c);
         for (;;) {
             for (int i = 0; i < 16; i++) seen |= 1u << cell(b, i);
+            if (j->stop_exp && max_exp(b) >= j->stop_exp) break;
             if (j->tr) {
                 if (mv % j->every == 0 && kept < j->cap) {
                     j->tr[((size_t)g * j->cap + kept) * 2] = lo64(b);
@@ -1917,6 +1961,7 @@ static void *from_worker(void *arg) {
         j->maxtile[g] = max_exp(b) ? 1 << max_exp(b) : 0;
         j->score[g] = sc;
         j->moves[g] = mv;
+        if (j->secs) j->secs[g] = thread_seconds() - t0;
     }
     ctx_free(c);
     return NULL;
@@ -1929,6 +1974,22 @@ void nt_play_boards(void *p, const uint64_t *starts_lohi, long n, int depth, int
     long nn = n, next = 0;
     board_t *starts = unpack_boards(starts_lohi, &nn);
     from_job_t job = {net, depth, &next, nn, seed, starts, maxtile, moves, score, seen, 0, 0, NULL, NULL, NULL, NULL, NULL};
+    run_workers(from_worker, &job, threads);
+    free(starts);
+}
+
+/* nt_play_boards, but a game ends as soon as it holds a tile stop_tile or larger (0 = never; for one leg of the
+ * late game), and secs (may be NULL) gets each game's CPU time on its thread. */
+void nt_play_boards_stop(void *p, const uint64_t *starts_lohi, long n, int depth, int threads, uint64_t seed,
+                         int64_t stop_tile, int32_t *maxtile, int64_t *score, int32_t *moves, uint32_t *seen,
+                         double *secs) {
+    net_t *net = (net_t *)p;
+    long nn = n, next = 0;
+    board_t *starts = unpack_boards(starts_lohi, &nn);
+    int e = 0;
+    while (stop_tile > 1 && ((int64_t)1 << e) < stop_tile && e < 31) e++;
+    from_job_t job = {net, depth, &next, nn, seed, starts, maxtile, moves, score, seen, 0, 0, NULL, NULL, NULL, NULL, NULL,
+                      stop_tile > 1 ? e : 0, secs};
     run_workers(from_worker, &job, threads);
     free(starts);
 }
@@ -2201,6 +2262,8 @@ void nt_set_block_b5_first(void *p, int on) { ((net_t *)p)->block_b5_first = on 
 int nt_get_block_b5_first(void *p) { return ((net_t *)p)->block_b5_first; }
 void nt_set_block_far(void *p, int mode) { ((net_t *)p)->block_far = mode < 0 ? 0 : mode > 2 ? 2 : mode; }
 int nt_get_block_far(void *p) { return ((net_t *)p)->block_far; }
+void nt_set_block_step(void *p, float v) { ((net_t *)p)->block_step = v > 0.0f ? v : 0.0f; }
+float nt_get_block_step(void *p) { return ((net_t *)p)->block_step; }
 void nt_set_block_loose(void *p, int on) { ((net_t *)p)->block_loose = on != 0; }
 int nt_get_block_loose(void *p) { return ((net_t *)p)->block_loose; }
 
@@ -2335,7 +2398,14 @@ int nt_heur_orient(uint64_t lo, uint64_t hi, uint64_t *out_lo, uint64_t *out_hi)
  * node whose own score is below `pass` is not searched further (his pruning; -inf = off). Values share the
  * transposition table with the network's under a tag in the key's unused top bits, which also names pass and
  * lost when they depend on the root. Leaves, whose value is their score alone, have a table of their own. */
-typedef struct { board_t tag; double pass, lost; } heur_t;
+typedef struct { board_t tag; double pass, lost, cutoff; } heur_t;
+
+/* The tag bits a search's cutoff adds (0: none, the tags of old): bits 88..119 the cutoff as a float. Values
+ * searched under another cutoff never answer for these. */
+static inline board_t heur_tag_extra(double cutoff) {
+    union { float f; uint32_t u; } k = {(float)cutoff};
+    return cutoff > 0.0 ? (board_t)k.u << 88 : 0;
+}
 
 /* A leaf's score, kept (search_ctx_t.hleaf, 2^HLEAF_BITS of them, direct mapped): the board's 80 bits, lo and the
  * top 16 in hi with bit 31 set (an empty slot matches nothing), and its points. Points fit 32 bits: a line scores
@@ -2463,7 +2533,7 @@ static double heur_spawns(search_ctx_t *c, const heur_t *h, board_t after, unsig
             hspawn_kid(&s, cells[j >> 1], 1 + (j & 1), &kid[j & 1], &tb, &a[0], &a[1], &a[2], &a[3]);
             a[0] = a[0] == tb ? kid[j & 1] : transpose(a[0]);
             a[2] = a[2] == tb ? kid[j & 1] : transpose(a[2]);
-            if (c->tt && !((j & 1 ? p4 : p2) < c->cutoff))
+            if (c->tt && !((j & 1 ? p4 : p2) < h->cutoff))
                 for (int d = 0; d < 4; d++)
                     if (a[d] != kid[j & 1]) __builtin_prefetch(&c->tt[tt_hash(c, a[d] | h->tag)]);
         }
@@ -2472,12 +2542,21 @@ static double heur_spawns(search_ctx_t *c, const heur_t *h, board_t after, unsig
     return sum;
 }
 
+/* With a cutoff (h->cutoff > 0) a node's value depends on the probability it is searched at, so that probability
+ * is rounded to a float (paths to one node that differ only in the order of their factors then mostly meet) and a
+ * table entry answers only for the same rounded probability, under the same cutoff (in the tag): the value is a
+ * function of (board, depth, probability, settings) alone, whatever the table held before, so play is the same
+ * whatever games or searches a context ran earlier and on whichever thread. Without a cutoff the probability is
+ * never looked at. */
 static double heur_chance(search_ctx_t *c, const heur_t *h, board_t after, int depth, double prob) {
-    if (prob < c->cutoff) depth = 0;
+    if (h->cutoff > 0.0) {
+        prob = (double)(float)prob;
+        if (prob < h->cutoff) depth = 0;
+    }
     if (depth == 0) return heur_leaf(c, after);
     board_t key = after | h->tag;
     tt_entry_t *e = c->tt ? &c->tt[tt_hash(c, key)] : NULL;
-    if (e && e->key == key && e->depth == depth + 1) return e->val;
+    if (e && e->key == key && e->depth == depth + 1 && (h->cutoff <= 0.0 || e->prob == (float)prob)) return e->val;
     double v;
     /* a score is finite: with pass = -inf every node is searched, and its own score is not needed */
     if (h->pass == -HUGE_VAL || (v = heur_score(after)) >= h->pass) {
@@ -2491,6 +2570,7 @@ static double heur_chance(search_ctx_t *c, const heur_t *h, board_t after, int d
         e->key = key;
         e->depth = (uint8_t)(depth + 1);
         e->val = v;
+        e->prob = (float)prob;
     }
     return v;
 }
@@ -2509,11 +2589,13 @@ static int heur_sym(search_ctx_t *c, board_t b) {
  * afterstate turned. Without pruning, his settings without his tables (-T): a loss is worth -2^22. With it, his
  * settings beside his tables: a loss is worth -max(2^17, 2 x the largest tile's score), and spawn nodes below
  * twice the largest tile's score are not searched further, unless the root itself scores below 0. */
-static int heur_best(search_ctx_t *c, board_t b, int depth) {
+static int heur_best(search_ctx_t *c, board_t b, int depth, double cutoff) {
     pthread_once(&heur_once, heur_init);
     if (!c->hleaf) c->hleaf = (hleaf_t *)calloc((size_t)1 << HLEAF_BITS, sizeof(hleaf_t));
     int s = heur_sym(c, b), top = max_exp(b);
-    heur_t h = {(board_t)0x80 << 120, -HUGE_VAL, -(double)(1 << 22)};
+    cutoff = cutoff > 0.0 ? (double)(float)cutoff : 0.0;      /* the cutoff the tag names, exactly */
+    board_t extra = heur_tag_extra(cutoff);
+    heur_t h = {((board_t)0x80 << 120) | extra, -HUGE_VAL, -(double)(1 << 22), cutoff};
     if (c->net->heur_prune) {
         double ts = (double)((int64_t)top << top);
         /* 1: his small build's rule (prune unless the root scores below 0); 2: his big build's (prune only when the
@@ -2521,7 +2603,7 @@ static int heur_best(search_ctx_t *c, board_t b, int depth) {
         int open = heur_score(sym_board(b, s)) < (c->net->heur_prune == 2 ? 2.0 * ts : 0.0);
         h.pass = open ? -HUGE_VAL : 2.0 * ts;
         h.lost = -fmax((double)(1 << 17), 2.0 * ts);
-        h.tag = (board_t)(0xC0 | (open ? 0x20 : 0) | top) << 120;
+        h.tag = ((board_t)(0xC0 | (open ? 0x20 : 0) | top) << 120) | extra;
     }
     int best = -1;
     double bestv = 0.0;
@@ -2533,7 +2615,7 @@ static int heur_best(search_ctx_t *c, board_t b, int depth) {
         if (best < 0 || v > bestv) { bestv = v; best = d; }
     }
     if (c->net->heur_prune == 2 && best >= 0 && bestv < 0.0) {   /* big build: in trouble, search again unpruned */
-        heur_t h0 = {(board_t)0x80 << 120, -HUGE_VAL, -(double)(1 << 22)};
+        heur_t h0 = {((board_t)0x80 << 120) | extra, -HUGE_VAL, -(double)(1 << 22), cutoff};
         best = -1;
         for (int d = 0; d < 4; d++) {
             int r;
@@ -2556,6 +2638,39 @@ void nt_set_heur_depth(void *p, int depth) { ((net_t *)p)->heur_depth = depth < 
 int nt_get_heur_depth(void *p) { return ((net_t *)p)->heur_depth; }
 void nt_set_heur_from(void *p, int64_t from) { ((net_t *)p)->heur_from = from < 0 ? 0 : from; }
 int64_t nt_get_heur_from(void *p) { return ((net_t *)p)->heur_from; }
+void nt_set_heur_cutoff(void *p, double cutoff) { ((net_t *)p)->heur_cutoff = cutoff > 0.0 ? cutoff : 0.0; }
+double nt_get_heur_cutoff(void *p) { return ((net_t *)p)->heur_cutoff; }
+
+/* Depth tiers: n pairs (scale[i], depth[i]), each with its cutoff (cutoffs NULL or < 0: heur_cutoff's). A late board
+ * is searched at the depth (and cutoff) of the largest scale its tile set (board_scale) reaches; below every scale,
+ * at heur_depth. n = 0 clears. Returns the tiers kept (scales sorted, at most HEUR_SCHED_MAX, depth at least 1;
+ * -1, nothing changed, when an entry is out of range or a scale repeats). */
+int nt_set_heur_schedule(void *p, const int64_t *scale, const int *depth, const double *cutoff, int n) {
+    net_t *net = (net_t *)p;
+    if (n < 0 || n > HEUR_SCHED_MAX) return -1;
+    int64_t sc[HEUR_SCHED_MAX];
+    int dp[HEUR_SCHED_MAX];
+    double ct[HEUR_SCHED_MAX];
+    for (int i = 0; i < n; i++) {
+        if (scale[i] < 0 || depth[i] < 1 || depth[i] > 254) return -1;
+        int k = i;                                                /* insertion sort by scale */
+        while (k > 0 && sc[k - 1] > scale[i]) { sc[k] = sc[k - 1]; dp[k] = dp[k - 1]; ct[k] = ct[k - 1]; k--; }
+        if (k > 0 && sc[k - 1] == scale[i]) return -1;
+        sc[k] = scale[i];
+        dp[k] = depth[i];
+        ct[k] = cutoff && cutoff[i] >= 0.0 ? cutoff[i] : -1.0;
+    }
+    net->heur_sched_n = n;
+    for (int i = 0; i < n; i++) { net->heur_sched_scale[i] = sc[i]; net->heur_sched_depth[i] = dp[i]; net->heur_sched_cutoff[i] = ct[i]; }
+    return n;
+}
+int nt_get_heur_schedule(void *p, int64_t *scale, int *depth, double *cutoff) {
+    net_t *net = (net_t *)p;
+    for (int i = 0; i < net->heur_sched_n; i++) {
+        scale[i] = net->heur_sched_scale[i]; depth[i] = net->heur_sched_depth[i]; cutoff[i] = net->heur_sched_cutoff[i];
+    }
+    return net->heur_sched_n;
+}
 
 static int best_move(search_ctx_t *c, board_t b, int depth) {
     int held = 0;
@@ -2575,11 +2690,22 @@ static int best_move(search_ctx_t *c, board_t b, int depth) {
         if ((present & c->net->deep_need) == c->net->deep_need) depth = c->net->deep_depth;
     }
     int heur = c->net->heur && board_scale(real) >= (c->net->heur_from ? c->net->heur_from : HEUR_FROM);   /* the late game by hand: the real board, no bonus */
+    double hbase = c->net->heur_cutoff > 0.0 ? c->net->heur_cutoff : c->cutoff, hcut = hbase;
     if (!heur) b = root_board(c->net, b);
-    else if (c->net->heur_depth) depth = c->net->heur_depth;
+    else {
+        int hd = c->net->heur_depth;
+        if (c->net->heur_sched_n) {                            /* the tier of the largest scale reached */
+            int64_t sc = board_scale(real);
+            for (int i = 0; i < c->net->heur_sched_n && sc >= c->net->heur_sched_scale[i]; i++) {
+                hd = c->net->heur_sched_depth[i];
+                hcut = c->net->heur_sched_cutoff[i] >= 0.0 ? c->net->heur_sched_cutoff[i] : hbase;
+            }
+        }
+        if (hd) depth = hd;
+    }
     int cap = c->net->depth_cap[count_empty(b)];
     if (cap && depth > cap) depth = cap;
-    if (heur) return heur_best(c, b, depth);
+    if (heur) return heur_best(c, b, depth, hcut);
     int best = -1;
     double bestv = 0.0;
     for (int d = 0; d < 4; d++) {
@@ -2888,6 +3014,65 @@ void nt_play_from(void *p, long games, long first, int depth, double cutoff, int
     long next = 0;
     play_job_t job = {(net_t *)p, depth, cutoff, &next, games, first, seed, scores, maxtiles, moves};
     run_workers(play_worker, &job, threads);
+}
+
+/* Games ids[0 .. n - 1] of the seed (any numbers, in any order), each played exactly as nt_play_trace plays it,
+ * with its wall-clock seconds. One search context a thread for the whole list, not one a game. With cutoff 0 a
+ * cached search value depends on its board and depth alone, so a context's table carried from game to game
+ * changes no move; with a cutoff it depends on the probability the node was reached with, so the table is
+ * cleared before each game, as a fresh context would be. */
+typedef struct {
+    net_t *net;
+    int depth;
+    double cutoff;
+    long *next, n;
+    const int64_t *ids;
+    uint64_t seed;
+    int64_t *scores;
+    int32_t *maxtiles, *moves;
+    double *seconds;
+} list_job_t;
+
+static void *list_worker(void *arg) {
+    list_job_t *j = (list_job_t *)arg;
+    search_ctx_t *c = ctx_create(j->net, j->cutoff);
+    size_t tt_bytes = (((size_t)1 << c->bits) + ((size_t)1 << LEAF_BITS)) * sizeof(tt_entry_t);
+    int used = 0;
+    for (;;) {
+        long i = __atomic_fetch_add(j->next, 1, __ATOMIC_RELAXED);
+        if (i >= j->n) break;
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        if (used && j->cutoff != 0.0 && c->tt) memset(c->tt, 0, tt_bytes);
+        used = 1;
+        uint64_t rng = game_seed(j->seed, (long)j->ids[i]);
+        board_t b = spawn(spawn(0, &rng), &rng);
+        int64_t sc = 0;
+        int32_t mv = 0;
+        ctx_new_game(c);
+        for (;;) {
+            int d = best_move(c, b, j->depth);
+            if (d < 0) break;
+            int r;
+            b = spawn(do_move(b, d, &r), &rng);
+            sc += r;
+            mv++;
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        j->scores[i] = sc;
+        j->maxtiles[i] = max_exp(b) ? (1 << max_exp(b)) : 0;
+        j->moves[i] = mv;
+        if (j->seconds) j->seconds[i] = (double)(t1.tv_sec - t0.tv_sec) + 1e-9 * (double)(t1.tv_nsec - t0.tv_nsec);
+    }
+    ctx_free(c);
+    return NULL;
+}
+
+void nt_play_games(void *p, const int64_t *ids, long n, int depth, double cutoff, int threads, uint64_t seed,
+                   int64_t *scores, int32_t *maxtiles, int32_t *moves, double *seconds) {
+    long next = 0;
+    list_job_t job = {(net_t *)p, depth, cutoff, &next, n, ids, seed, scores, maxtiles, moves, seconds};
+    run_workers(list_worker, &job, threads < 1 ? 1 : threads > n ? (int)(n > 0 ? n : 1) : threads);
 }
 
 void nt_play(void *p, long games, int depth, double cutoff, int threads, uint64_t seed,

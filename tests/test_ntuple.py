@@ -2193,7 +2193,7 @@ def _blk_fits(sh, b, a):
 
 
 def _blk_choose_ref(real, loaded, value, after_of, sym, mins=(0.0, 0.0), b5_first=False, far=0, trace=None,
-                    loose=False):
+                    loose=False, step=0.0):
     """The block tier's rule written out plainly: (move, (shape, table anchor, orientation)) or (-1, None).
     loaded {shape: anchors}; value(sh, a, t): the table's float32 chance of the free tiles of t; after_of(real, d):
     the board after move d or None if it does not change; sym(i, s): the engine's cell map (o[i] = real[sym(i, s)]).
@@ -2202,8 +2202,10 @@ def _blk_choose_ref(real, loaded, value, after_of, sym, mins=(0.0, 0.0), b5_firs
     the table is above the anchor, outside the anchor's caps or at its goal). Order: b5 first if asked, then the
     larger table, then b6, then the orientation. A reading plays its best move (made on the real board, the block
     unmoved, the afterstate under the caps: 1 at a goal, else the mean over new tiles of the table's chance; the
-    first move wins ties) if that chance is above the shape's minimum. trace (a list): gets (shape, a, s, best move,
-    its chance, each move's chance or None) for every reading tried."""
+    first move wins ties) if that chance is above the shape's minimum. With step > 0, a reading whose best chance
+    is step or less is read in the next smaller loaded table instead, down while its free tiles fit the caps: the
+    first whose chance is above step plays; at its goal the reading gives way; none: as without step. trace (a
+    list): gets (shape, a, s, best move, its chance, each move's chance or None) for every reading tried."""
     readings = []
     for s in range(8):
         o = [real[sym(i, s)] for i in range(16)]
@@ -2216,9 +2218,7 @@ def _blk_choose_ref(real, loaded, value, after_of, sym, mins=(0.0, 0.0), b5_firs
             if far == 2 and a > own and (not _blk_fits(sh, o, own) or _blk_goal(sh, o, own)):
                 continue
             readings.append(((1 - shi) if b5_first else 0, -a, shi, s))
-    for _, na, shi, s in sorted(readings):
-        sh, a = ("b6", "b5")[shi], -na
-        o = [real[sym(i, s)] for i in range(16)]
+    def best(sh, a, s, o):
         best_d, best_v, vals = -1, np.float32(0.0), [None] * 4
         for d in range(4):
             m = after_of(real, d)
@@ -2244,14 +2244,32 @@ def _blk_choose_ref(real, loaded, value, after_of, sym, mins=(0.0, 0.0), b5_firs
                 best_d, best_v = d, v
         if trace is not None:
             trace.append((sh, a, s, best_d, float(best_v), vals))
+        return best_d, best_v
+
+    for _, na, shi, s in sorted(readings):
+        sh, a = ("b6", "b5")[shi], -na
+        o = [real[sym(i, s)] for i in range(16)]
+        best_d, best_v = best(sh, a, s, o)
+        if step > 0 and best_v <= np.float32(step):
+            for b in sorted((x for x in loaded.get(sh, ()) if x < a), reverse=True):
+                if not _blk_fits(sh, o, b):
+                    break
+                if _blk_goal(sh, o, b):
+                    best_d = -1
+                    break
+                d, v = best(sh, b, s, o)
+                if d >= 0 and v > np.float32(step):
+                    best_d, best_v = d, v
+                    break
         if best_d >= 0 and best_v > np.float32(mins[shi]):
             return best_d, (sh, a, s)
     return -1, None
 
 
-def _blk_random_boards(rng, loaded, n, loose=False):
+def _blk_random_boards(rng, loaded, n, loose=False, low=0):
     """n real boards holding a regular block of either shape (any orientation), its anchor near the loaded
-    tables' ({shape: anchors}), free tiles under the caps of the anchor or one above, at least one empty cell."""
+    tables' ({shape: anchors}), free tiles under the caps of the anchor or one above, at least one empty cell.
+    low > 0: free tiles at least `low` under the anchor's caps (boards that smaller tables hold too)."""
     CAP = {"b6": [1, 2, 1, 2, 3, 3, 3, 3, 3, 3], "b5": [2, 1, 2, 2, 2, 2, 2, 3, 3, 3, 3]}
     lo, hi = min(min(v) for v in loaded.values()), max(max(v) for v in loaded.values())
     boards = []
@@ -2264,7 +2282,7 @@ def _blk_random_boards(rng, loaded, n, loose=False):
                 b[4], b[5], b[6] = sorted((b[4], b[5], b[6]), reverse=True)
             if _blk_anchor(sh, b, loose) == own:
                 break
-        ca = own + int(rng.integers(0, 2)) if sh == "b6" else own   # free tiles under the caps of own or own + 1
+        ca = own + int(rng.integers(0, 2)) if sh == "b6" and not low else own - low   # under own's or own + 1's caps
         for c, k in zip(_BLK_FREE[sh], CAP[sh]):
             if rng.random() < 0.6:
                 b[c] = int(rng.integers(0, max(0, ca - k) + 1))
@@ -2302,7 +2320,8 @@ def after_of(real, d):
     b = bits(real); m = nt.move(b, d)[0]
     return None if m == b else [int(x) for x in nt.from_bits(m).ravel()]
 loose_boards = len(sys.argv) > 7 and sys.argv[7] == "1"
-boards = _blk_random_boards(np.random.default_rng(int(sys.argv[4])), loaded, int(sys.argv[5]), loose_boards)
+low = int(sys.argv[8]) if len(sys.argv) > 8 else 0
+boards = _blk_random_boards(np.random.default_rng(int(sys.argv[4])), loaded, int(sys.argv[5]), loose_boards, low)
 net = nt.NTupleNet(patterns=[[0, 1, 2, 3]], tc=False)
 net.block_tier = True
 mode = sys.argv[6] if len(sys.argv) > 6 else "ref"   # ref, trace (ref and its readings), engine (engine only)
@@ -2311,6 +2330,7 @@ for st in settings:
     net.block_min_b6, net.block_min_b5 = st.get("min_b6", 0), st.get("min_b5", 0)
     net.block_b5_first, net.block_far = st.get("b5_first", 0), st.get("far", 0)
     net.block_loose = st.get("loose", 0)
+    net.block_step = st.get("step", 0)
     eng, ref, traces = [], [], []
     for real in boards:
         c0 = nt.block_tier_moves()
@@ -2320,7 +2340,7 @@ for st in settings:
             traces.append([])
             ref.append(_blk_choose_ref(real, loaded, value, after_of, nt.sym_cell, (st.get("min_b6", 0),
                        st.get("min_b5", 0)), bool(st.get("b5_first", 0)), st.get("far", 0), traces[-1],
-                       bool(st.get("loose", 0)))[0])
+                       bool(st.get("loose", 0)), st.get("step", 0))[0])
     out.append({"engine": eng, "ref": ref} | ({"trace": traces} if mode == "trace" else {}))
 print(json.dumps(out))
 """
@@ -2355,6 +2375,44 @@ def test_block_chooser_options_match_the_rule(tmp_path):
     # block), so b5 first changes nothing; with far a b6 table one above its anchor can tie with b5's.
     assert diff(2, 0) == 0 and diff(6, 4) >= 4
     assert diff(4, 0) >= 40 and diff(5, 0) >= 8 and diff(4, 5) >= 30 and diff(7, 0) >= 20
+
+
+def test_block_step_reads_a_nearer_table_when_the_goal_is_out_of_reach(tmp_path):
+    """block_step (the b6 a11 collapse: with b6_a11.mv8 loaded, stage-F boards [65536 32768 16384 / 8192 4096 2048]
+    were read in a11, whose goal, a 1024 set-up, has chance ~3e-4 there; the tier played for it and games died in
+    ~100 moves, 0 of 6,556 made the 1024 against 10.7% with a10): a reading whose best chance is the step or less
+    is read in the next smaller table; the engine chooses as the plainly written rule on random boards, alone and
+    with the other options; it changes choices only where a reading was at or below the step; off, nothing
+    changes."""
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parent.parent
+    for sh, anchors in (("b6", "4,5,6"), ("b5", "4,5")):
+        subprocess.run([sys.executable, str(root / "examples" / "build_endgame.py"), "--block", sh, "--anchors",
+                        anchors, "--threads", "2", "--out", str(tmp_path / sh)], check=True, capture_output=True)
+    settings = [{}, {"step": 0.6}, {"step": 0.95}, {"far": 2, "min_b6": 0.2}, {"step": 0.95, "far": 2, "min_b6": 0.2},
+                {"loose": 1}, {"step": 0.95, "loose": 1}]
+    r = subprocess.run([sys.executable, "-c", _CHOOSER_CHECK, f"{tmp_path / 'b6'},{tmp_path / 'b5'}",
+                        json.dumps(settings), str(root / "tests"), "13", "1000", "trace", "0", "1"],
+                       capture_output=True, text=True, cwd=root)
+    assert r.returncode == 0, r.stderr
+    got = json.loads(r.stdout.strip().splitlines()[-1])
+    for st, g in zip(settings, got):
+        assert g["engine"] == g["ref"], st
+    diff = lambda i, j: sum(x != y for x, y in zip(got[i]["ref"], got[j]["ref"]))
+    steps = [sum(any(u[0] == t[0] and u[2] == t[2] and u[1] < t[1] for t, u in zip(tr, tr[1:])) for tr in g["trace"])
+             for g in got]
+    assert steps[0] == steps[3] == steps[5] == 0 and steps[1] >= 50 and steps[2] > steps[1] and steps[4] >= 50
+    # the smaller table mostly agrees on the move; it differs on a few boards (and the engine follows the rule)
+    assert diff(1, 0) >= 1 and diff(2, 0) >= 3 and diff(4, 3) >= 2 and diff(6, 5) >= 3
+    # a changed choice always comes from a reading at or below the step (read again in a smaller table, or giving
+    # way at that table's goal)
+    for i, step in ((1, 0.6), (2, 0.95)):
+        for k, (x, y) in enumerate(zip(got[0]["ref"], got[i]["ref"])):
+            if x != y:
+                assert any(t[4] <= step for t in got[i]["trace"][k]), (k, got[i]["trace"][k])
 
 
 def test_block_loose_rule_matches_the_reference(tmp_path):
@@ -2802,4 +2860,153 @@ def test_evil_searches_pick_legal_moves_and_model_beats_minimax_value():
             assert vm >= v - 1e-6          # the real placer is one of the placements minimax assumes the worst of
     full = nt.to_bits(np.array([[1, 2, 1, 2], [2, 1, 2, 1], [1, 2, 1, 2], [2, 1, 2, 1]]))
     assert n.evil_best(full, 2)[0] == -1 and n.evil_model_best(full, 2)[0] == -1
+    n.close()
+
+
+def _ref_heur_move_cut(bits, depth, cutoff, prune=False):
+    """_ref_heur_move with a probability cutoff: a node's probability is rounded to a float32 where it is searched,
+    a node below the cutoff is a leaf, and a spawn's children get (prob x 0.9 or 0.1) / empties."""
+    s = _ref_orient(bits)
+    top = max(nt.cell(bits, i) for i in range(16))
+    ts = top << top
+    pass_, lost = -np.inf, -float(1 << 22)
+    if prune:
+        pass_ = -np.inf if _ref_heur(_turn(bits, s)) < 0 else 2.0 * ts
+        lost = -float(max(1 << 17, 2 * ts))
+    cut = float(np.float32(cutoff))
+
+    def chance(after, depth, prob):
+        prob = float(np.float32(prob))
+        if prob < cut:
+            depth = 0
+        v = float(_ref_heur(after))
+        if depth == 0 or v < pass_:
+            return v
+        empties = [i for i in range(16) if nt.cell(after, i) == 0]
+        total = 0.0
+        for i in empties:
+            total += 0.9 * maxnode(nt.with_cell(after, i, 1), depth - 1, prob * 0.9 / len(empties))
+            total += 0.1 * maxnode(nt.with_cell(after, i, 2), depth - 1, prob * 0.1 / len(empties))
+        return total / len(empties)
+
+    def maxnode(b, depth, prob):
+        vals = [chance(nb, depth, prob) for nb in (nt.move(b, d)[0] for d in range(4)) if nb != b]
+        return max(vals) if vals else lost
+
+    best, best_v = -1, None
+    for d in range(4):
+        nb = nt.move(bits, d)[0]
+        if nb != bits:
+            v = chance(_turn(nb, s), depth, 1.0)
+            if best_v is None or v > best_v:
+                best, best_v = d, v
+    return best
+
+
+@pytest.mark.parametrize("prune", [False, True])
+def test_heuristic_cutoff_is_the_expectimax_with_a_probability_cutoff(prune):
+    """heuristic_cutoff c scores nodes reached with probability below c as leaves, and is the same as passing c as
+    the search's own cutoff; 0 keeps the search's cutoff (the old behaviour)."""
+    n = nt.NTupleNet(patterns=[[0, 1, 2, 3], [4, 5, 6, 7]], tc=False)
+    n.heuristic_late, n.heuristic_prune = True, prune
+    assert n.heuristic_cutoff == 0.0
+    rng = np.random.default_rng(61)
+    boards = _late_boards(rng, 20, empties=2) + _late_boards(rng, 20, empties=3, ordered=True)
+    want = [_ref_heur_move_cut(b, 2, 0.05, prune) for b in boards]
+    assert want != [_ref_heur_move(b, 2, prune) for b in boards]     # the cutoff changes some moves
+    assert [n.best_move(b, depth=2, cutoff=0.05) for b in boards] == want
+    n.heuristic_cutoff = 0.05
+    assert n.heuristic_cutoff == 0.05
+    assert [n.best_move(b, depth=2) for b in boards] == want
+    n.heuristic_cutoff = 0.0
+    assert [n.best_move(b, depth=2) for b in boards] == [_ref_heur_move(b, 2, prune) for b in boards]
+    n.close()
+
+
+def test_heuristic_cutoff_play_does_not_depend_on_earlier_searches_or_threads():
+    """With a cutoff, a game is the same whatever the search tables held before (other games on the thread, other
+    boards searched first, the cutoff-free values of the same boards) and on one thread or two."""
+    rng = np.random.default_rng(62)
+    boards = _late_boards(rng, 40, empties=6) + _late_boards(rng, 40, empties=6, ordered=True)
+
+    def player():
+        n = _heuristic_player("own")
+        n.heuristic_depth, n.heuristic_prune, n.heuristic_cutoff = 3, "big", 1 / 256
+        return n
+    fresh = player()
+    want = [fresh.best_move(b, depth=1) for b in boards]
+    warm = player()
+    for b in boards[::-1]:                        # every board searched once before, in another order
+        warm.best_move(b, depth=1)
+    warm.heuristic_cutoff = 0.0
+    for b in boards:                              # and once without the cutoff, through the same table
+        warm.best_move(b, depth=1)
+    warm.heuristic_cutoff = 1 / 256
+    assert [warm.best_move(b, depth=1) for b in boards] == want
+    for b in boards[:5]:                          # one context, a different cutoff in between
+        warm.best_move(b, depth=1, cutoff=0.01)
+    assert [warm.best_move(b, depth=1) for b in boards] == want
+
+    n = player()
+    n.heuristic_orientation, n.heuristic_depth = "sticky", 2
+    games = _late_boards(np.random.default_rng(63), 4, empties=8, ordered=True)
+    game = games[0]
+    runs = [n.play_boards([b, game], depth=1, threads=1, seed=7) for b in [game] + games[1:]]
+    runs.append(n.play_boards([games[2], game], depth=1, threads=2, seed=7))
+    runs.append(n.play_boards(np.array([nt.from_bits(b) for b in [games[3], game]]), depth=1, threads=2, seed=7))
+    assert runs[0]["moves"][1] > 50
+    for r in runs[1:]:
+        for k in ("max_tile", "score", "moves", "seen"):
+            assert r[k][1] == runs[0][k][1]
+    fresh.close()
+    warm.close()
+    n.close()
+
+
+def test_heuristic_schedule_picks_the_depth_of_the_largest_tier_reached():
+    n = nt.NTupleNet(patterns=[[0, 1, 2, 3], [4, 5, 6, 7]], tc=False)
+    n.heuristic_late = True
+    assert n.heuristic_schedule == []
+    rng = np.random.default_rng(64)
+    boards = _late_boards(rng, 9, empties=3)      # every third one holds a 65536 and a 16384
+    big = [max(nt.cell(b, i) for i in range(16)) == 16 for b in boards]   # tile set 65536 or more
+    assert any(big) and not all(big)
+    n.heuristic_schedule = [(65536, 2), (49152, 1)]
+    assert n.heuristic_schedule == [(49152, 1, None), (65536, 2, None)]
+    assert [n.best_move(b, depth=3) for b in boards] == [_ref_heur_move(b, 2 if g else 1) for b, g in zip(boards, big)]
+    n.heuristic_schedule = "65536:2:0.05"         # below every tier: heuristic_depth (or the depth asked for)
+    assert n.heuristic_schedule == [(65536, 2, 0.05)]
+    assert [n.best_move(b, depth=1) for b in boards] == \
+        [_ref_heur_move_cut(b, 2, 0.05) if g else _ref_heur_move(b, 1) for b, g in zip(boards, big)]
+    n.heuristic_depth = 2
+    assert [n.best_move(b, depth=1) for b, g in zip(boards, big) if not g] == \
+        [_ref_heur_move(b, 2) for b, g in zip(boards, big) if not g]
+    for bad in ([(49152, 0)], [(49152, 2), (49152, 3)], [(1, 1)] * 9, "49152", "49152:x"):
+        with pytest.raises(ValueError):
+            n.heuristic_schedule = bad
+    assert n.heuristic_schedule == [(65536, 2, 0.05)]
+    n.heuristic_schedule = []
+    assert n.heuristic_schedule == []
+    n.close()
+
+
+def test_play_boards_stops_at_a_tile_and_times_each_game():
+    n = _heuristic_player("sticky")
+    n.heuristic_depth = 1
+    boards = _late_boards(np.random.default_rng(66), 6, empties=8, ordered=True)
+    whole = n.play_boards(boards, depth=1, threads=2, seed=3)
+    timed = n.play_boards(boards, depth=1, threads=2, seed=3, timed=True)
+    for k in ("max_tile", "score", "moves", "seen"):
+        assert (timed[k] == whole[k]).all()
+    assert (timed["seconds"] > 0).all()
+    stop = 1 << (int(whole["max_tile"].max()).bit_length() - 1)      # the largest tile some game reaches
+    part = n.play_boards(boards, depth=1, threads=2, seed=3, stop_tile=stop)
+    assert "seconds" not in part
+    for i in range(len(boards)):
+        if whole["max_tile"][i] >= stop:
+            assert part["max_tile"][i] == stop and part["moves"][i] <= whole["moves"][i]
+        else:
+            assert part["moves"][i] == whole["moves"][i] and part["score"][i] == whole["score"][i]
+    already = n.play_boards(boards, depth=1, threads=1, seed=3, stop_tile=32768)
+    assert (already["moves"] == 0).all()           # every board already holds the tile
     n.close()

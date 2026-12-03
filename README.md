@@ -181,7 +181,8 @@ replace them.
 - **A hand-written search** for every other board, four moves deep. It scores
   a board by how steadily the tiles fall away from one corner along rows and
   columns, with a heavy penalty for a large tile behind a smaller one. The
-  scoring, the block shapes and the idea of tables for them come from
+  scoring, the search's pruning rules, the block shapes (with their conditions
+  and goal patterns) and the idea of tables for them come from
   [macroxue/2048-ai](https://github.com/macroxue/2048-ai); I wrote the code
   here from scratch.
 
@@ -258,7 +259,7 @@ downgrading they report 563,316 over 10,000 games where this table has
 565,703, and 586,720 over 1,000 games where it has 589,335, with 32768 in
 57.9% and 62.0% of games. So this player is level with theirs at equal
 search, inside the error bars on both lines. Their best figure, 625,377 over
-100 games, is at a search three levels deeper than any run here.
+100 games, is at a search two levels deeper than any run here.
 
 Alone, these networks never made a 65536. Their best games end near 840,000
 points, a board holding every tile from 32768 down. Programs built on search

@@ -12,10 +12,10 @@ tables' build time is listed under Endgame tables.
 | Machine | Wall-clock | CPU | Self-play moves |
 | --- | --- | --- | --- |
 | MacBook (M3 Pro, 12 cores) | 16.2 h | 168 thread-hours, plus 71 min on its GPU | 116 billion |
-| ThinkPad (i5-1240P, 16 threads) | 72.3 h | 1,153 thread-hours | 1,130 billion |
-| Google Colab, CPU runtimes | 80.9 h | 645 vCPU-hours | 900 billion |
+| ThinkPad (i5-1240P, 16 threads) | 73.3 h | 1,169 thread-hours | 1,134 billion |
+| Google Colab, CPU runtimes | 81.9 h | 653 vCPU-hours | 900 billion |
 | Google Colab, GPU runtimes | 1.2 h | 1.2 GPU-hours | 10 billion |
-| **All** | **172 h** | **1,967 CPU thread-hours** | **about 2,160 billion** |
+| **All** | **173 h** | **1,990 CPU thread-hours** | **about 2,160 billion** |
 
 A thread-hour is one hardware thread busy for an hour. The threads are not
 equal: the ThinkPad's are held to about 20 W by its firmware and a Colab vCPU

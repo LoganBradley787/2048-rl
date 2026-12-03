@@ -296,16 +296,18 @@ static inline int stage_of(board_t b, const int64_t *bounds, int n_bounds) {
 
 int nt_stage_of(uint64_t lo, uint64_t hi, const int64_t *bounds, int n_bounds) { return stage_of(mk(lo, hi), bounds, n_bounds); }
 
-static int sym_cell(int cell, int s) {
-    int r = cell / 4, c = cell % 4;
-    if (s & 4) c = 3 - c;
-    for (int i = 0; i < (s & 3); i++) {
-        int nr = 3 - c, nc = r;
-        r = nr;
-        c = nc;
-    }
-    return r * 4 + c;
-}
+/* The cell that symmetry s puts at `cell`: the column mirrored (s & 4), then turned a quarter (s & 3) times. */
+static const uint8_t SYM_CELL[8][16] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {12, 8, 4, 0, 13, 9, 5, 1, 14, 10, 6, 2, 15, 11, 7, 3},
+    {15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0},
+    {3, 7, 11, 15, 2, 6, 10, 14, 1, 5, 9, 13, 0, 4, 8, 12},
+    {3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12},
+    {0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15},
+    {12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3},
+    {15, 11, 7, 3, 14, 10, 6, 2, 13, 9, 5, 1, 12, 8, 4, 0}};
+
+static inline int sym_cell(int cell, int s) { return SYM_CELL[s][cell]; }
 
 /* Snake-order score: the tiles read along the path 0 1 2 3 / 7 6 5 4 / 8 9 10 11 /
  * 15 14 13 12, the k-th weighted by decay^k, best of the 8 symmetries. A chain
@@ -1791,8 +1793,11 @@ static int blk_choose(const net_t *n, board_t board) {
     for (int i = 0; i < 16; i++) c[i] = (uint8_t)cell(board, i);
     int key[16], nc = 0;                                    /* readings, best first: (BLK_AMAX - a, shape, s) */
     for (int s = 0; s < 8; s++) {
+        const uint8_t *S = SYM_CELL[s];
+        uint8_t b0 = c[S[0]], b1 = c[S[1]];                 /* blk_anchor's first test, which both shapes share */
+        if (!b0 || !b1 || b0 == b1 || b1 == c[S[2]] || b0 == c[S[4]] || b1 == c[S[5]]) continue;
         uint8_t o[16];
-        for (int i = 0; i < 16; i++) o[i] = c[sym_cell(i, s)];
+        for (int i = 0; i < 16; i++) o[i] = c[S[i]];
         for (int sh = 0; sh < 2; sh++) {
             int own = blk_anchor(sh, o, n->block_loose), a = blk_table(sh, n->block_far ? blk_reach(sh, o, n->block_loose) : own);
             if (!a || !blk_fits(sh, o, a) || blk_goal(sh, o, a)) continue;
@@ -2482,23 +2487,70 @@ static inline void heur_take(double val, double *best, int *any) {
     if (!*any || val > *best) { *best = val; *any = 1; }
 }
 
-/* The sum over the spawns of a spawn node at depth 1, whose spawns' moves all end in leaves (heur_max at depth 0).
- * Up and down leaves are looked up turned. */
-static inline double heur_spawns1(search_ctx_t *c, const heur_t *h, board_t after, unsigned free_mask) {
+/* A spawn node's four moved boards (0 up, 1 right, 2 down, 3 left; up and down turned) with their scores line by
+ * line. A spawned board's move is one of them with one line replaced (row y; for up and down, turned row x), so its
+ * score is that board's with the replaced line and the four lines across it scored again: the same integers, the
+ * same sum exactly, without a turn or a full score per leaf. */
+typedef struct {
+    int64_t pts[4];                  /* each moved board's heur_points */
+    uint32_t row[4][4], col[4][4];   /* its rows and columns (its turned board's rows) */
+    int32_t rp[4][4], cp[4][4];      /* their scores */
+    unsigned moved[4];               /* bit i: the move changes line i of the afterstate (for up and down, column i) */
+} hlines_t;
+
+static inline void hlines_init(hlines_t *L, const hspawn_t *s) {
+    const board_t m[4] = {s->u, s->r, s->d, s->l};
+    for (int k = 0; k < 4; k++) {
+        board_t t = transpose(m[k]);
+        int64_t p = 0;
+        unsigned moved = 0;
+        for (int i = 0; i < 4; i++) {
+            L->row[k][i] = (uint32_t)(m[k] >> (ROW_BITS * i)) & ROW_MASK;
+            L->col[k][i] = (uint32_t)(t >> (ROW_BITS * i)) & ROW_MASK;
+            L->rp[k][i] = heur_line[L->row[k][i]];
+            L->cp[k][i] = heur_line[L->col[k][i]];
+            p += L->rp[k][i] + L->cp[k][i];
+            moved |= (unsigned)(L->row[k][i] != (k & 1 ? s->row[i] : s->col[i])) << i;
+        }
+        L->pts[k] = p;
+        L->moved[k] = moved;
+    }
+}
+
+/* The score of moved board k with its line r replaced by nr (a column unchanged scores as before). */
+static inline int64_t hlines_points(const hlines_t *L, int k, int r, uint32_t nr) {
+    int64_t p = L->pts[k] - L->rp[k][r] + heur_line[nr];
+    uint32_t keep = ~((uint32_t)CMASK << (CB * r));
+    for (int j = 0; j < 4; j++)
+        p += heur_line[(L->col[k][j] & keep) | ((nr >> (CB * j)) & CMASK) << (CB * r)] - L->cp[k][j];
+    return p;
+}
+
+/* The sum over the spawns of a spawn node whose spawns' moves all end in leaves (heur_max at depth 0): its value
+ * times the number of its empty cells. A leaf's value is its score (heur_score), and a spawned board with no move is
+ * worth lost. The best of the legal moves is taken on the integer scores, whose order converting to double keeps. */
+static inline double heur_spawns1(const heur_t *h, board_t after, unsigned free_mask) {
     hspawn_t s;
     hspawn_init(&s, after);
+    hlines_t L;
+    hlines_init(&L, &s);
     double sum = 0.0;
     for (unsigned m = free_mask; m; m &= m - 1) {
-        int i = __builtin_ctz(m);
+        int i = __builtin_ctz(m), y = i >> 2, x = i & 3;
+        unsigned ox = ~(1u << x), oy = ~(1u << y);
         for (int v = 1; v <= 2; v++) {
-            board_t b, tb, up, right, down, left;
-            hspawn_kid(&s, i, v, &b, &tb, &up, &right, &down, &left);
-            double best = h->lost;
-            int any = 0;
-            if (up != tb) heur_take(heur_leaf(c, up), &best, &any);
-            if (right != b) heur_take(heur_leaf(c, right), &best, &any);
-            if (down != tb) heur_take(heur_leaf(c, down), &best, &any);
-            if (left != b) heur_take(heur_leaf(c, left), &best, &any);
+            uint32_t rv = s.row[y] | (uint32_t)v << (CB * x), cv = s.col[x] | (uint32_t)v << (CB * y);
+            const rowent_t *re = &rowtab[rv], *ce = &rowtab[cv];
+            /* a move is legal when it changes the spawned line or another line (as the afterstate's move did) */
+            int g0 = (ce->left != cv) | ((L.moved[0] & ox) != 0), g1 = (re->right != rv) | ((L.moved[1] & oy) != 0);
+            int g2 = (ce->right != cv) | ((L.moved[2] & ox) != 0), g3 = (re->left != rv) | ((L.moved[3] & oy) != 0);
+            int64_t p0 = hlines_points(&L, 0, x, ce->left), p1 = hlines_points(&L, 1, y, re->right);
+            int64_t p2 = hlines_points(&L, 2, x, ce->right), p3 = hlines_points(&L, 3, y, re->left), bp = INT64_MIN;
+            bp = g0 && p0 > bp ? p0 : bp;
+            bp = g1 && p1 > bp ? p1 : bp;
+            bp = g2 && p2 > bp ? p2 : bp;
+            bp = g3 && p3 > bp ? p3 : bp;
+            double best = (g0 | g1 | g2 | g3) ? (double)bp : h->lost;
             sum += (v == 1 ? 0.9 : 0.1) * best;
         }
     }
@@ -2562,8 +2614,11 @@ static double heur_chance(search_ctx_t *c, const heur_t *h, board_t after, int d
     if (h->pass == -HUGE_VAL || (v = heur_score(after)) >= h->pass) {
         unsigned free_mask = empty_cells(after);
         int empty = __builtin_popcount(free_mask);
-        double sum = depth == 1 ? heur_spawns1(c, h, after, free_mask)
-                                : heur_spawns(c, h, after, free_mask, depth - 1, prob * 0.9 / empty, prob * 0.1 / empty);
+        double p2 = prob * 0.9 / empty;
+        /* the spawns' moves are all leaves: at depth 1, or when even a 2's chance is below the cutoff */
+        double sum = depth == 1 || (h->cutoff > 0.0 && (double)(float)p2 < h->cutoff)
+                         ? heur_spawns1(h, after, free_mask)
+                         : heur_spawns(c, h, after, free_mask, depth - 1, p2, prob * 0.1 / empty);
         v = sum / empty;
     }
     if (e) {

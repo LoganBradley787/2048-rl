@@ -3010,3 +3010,34 @@ def test_play_boards_stops_at_a_tile_and_times_each_game():
     already = n.play_boards(boards, depth=1, threads=1, seed=3, stop_tile=32768)
     assert (already["moves"] == 0).all()           # every board already holds the tile
     n.close()
+
+
+def test_play_boards_stops_at_a_tile_set_and_returns_last_boards():
+    def scale(g):                                    # board_scale: the sum of the distinct tiles on the board
+        return sum(1 << int(e) for e in set(np.asarray(g).reshape(16).tolist()) if e)
+
+    n = _heuristic_player("sticky")
+    n.heuristic_depth = 1
+    boards = _late_boards(np.random.default_rng(67), 9, empties=8, ordered=True)
+    whole = n.play_boards(boards, depth=1, threads=2, seed=5, ends=True)
+    assert whole["end_boards"].shape == (len(boards), 4, 4) and "seconds" not in whole
+    for i in range(len(boards)):                    # a game played out ends with no move left
+        b = nt.to_bits(whole["end_boards"][i])
+        assert all(nt.move(b, d)[0] == b for d in range(4))
+        assert 1 << int(whole["end_boards"][i].max()) == whole["max_tile"][i]
+    # 32768 + 16384 + 512: a tile set, not a tile (no game's largest tile is ever 49664); boards holding a 65536
+    # are past it from the start
+    stop = 32768 + 16384 + 512
+    part = n.play_boards(boards, depth=1, threads=2, seed=5, stop_tile=stop, ends=True)
+    stopped = 0
+    for i, g in enumerate(boards):
+        if scale(nt.from_bits(g)) >= stop:
+            assert part["moves"][i] == 0 and (part["end_boards"][i] == nt.from_bits(g)).all()
+        elif part["moves"][i] < whole["moves"][i]:
+            stopped += 1
+            assert scale(part["end_boards"][i]) >= stop
+            assert 512 in (1 << int(e) for e in part["end_boards"][i].reshape(16) if e)
+        else:
+            assert part["score"][i] == whole["score"][i] and (part["end_boards"][i] == whole["end_boards"][i]).all()
+    assert stopped and any(part["moves"] == 0)
+    n.close()

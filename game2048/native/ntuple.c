@@ -1906,8 +1906,9 @@ typedef struct {
     int every, cap;
     uint64_t *tr, *entry;
     int32_t *tr_n, *entry_mv, *rung4_mv;
-    int stop_exp;                 /* nt_play_boards_stop: a game ends once it holds a tile 2^stop_exp (0 = never) */
+    int64_t stop_scale;           /* nt_play_boards_stop: a game ends once its tile set (board_scale) reaches this (0 = never) */
     double *secs;                 /* ... and each game's CPU time on its thread, in seconds (or NULL) */
+    uint64_t *end;                /* ... and each game's last board (lo, hi), or NULL */
 } from_job_t;
 
 static double thread_seconds(void) {
@@ -1942,7 +1943,7 @@ static void *from_worker(void *arg) {
         ctx_new_game(c);
         for (;;) {
             for (int i = 0; i < 16; i++) seen |= 1u << cell(b, i);
-            if (j->stop_exp && max_exp(b) >= j->stop_exp) break;
+            if (j->stop_scale && board_scale(b) >= j->stop_scale) break;
             if (j->tr) {
                 if (mv % j->every == 0 && kept < j->cap) {
                     j->tr[((size_t)g * j->cap + kept) * 2] = lo64(b);
@@ -1967,6 +1968,7 @@ static void *from_worker(void *arg) {
         j->score[g] = sc;
         j->moves[g] = mv;
         if (j->secs) j->secs[g] = thread_seconds() - t0;
+        if (j->end) { j->end[2 * g] = lo64(b); j->end[2 * g + 1] = hi64(b); }
     }
     ctx_free(c);
     return NULL;
@@ -1983,18 +1985,17 @@ void nt_play_boards(void *p, const uint64_t *starts_lohi, long n, int depth, int
     free(starts);
 }
 
-/* nt_play_boards, but a game ends as soon as it holds a tile stop_tile or larger (0 = never; for one leg of the
- * late game), and secs (may be NULL) gets each game's CPU time on its thread. */
+/* nt_play_boards, but a game ends as soon as its tile set (board_scale) reaches stop_scale (0 = never; for one leg of
+ * the late game: 65536 = holds a 65536 or larger, 98304 = a 65536 and a 32768), secs (may be NULL) gets each game's
+ * CPU time on its thread and end (may be NULL) each game's last board (lo, hi). */
 void nt_play_boards_stop(void *p, const uint64_t *starts_lohi, long n, int depth, int threads, uint64_t seed,
-                         int64_t stop_tile, int32_t *maxtile, int64_t *score, int32_t *moves, uint32_t *seen,
-                         double *secs) {
+                         int64_t stop_scale, int32_t *maxtile, int64_t *score, int32_t *moves, uint32_t *seen,
+                         double *secs, uint64_t *end) {
     net_t *net = (net_t *)p;
     long nn = n, next = 0;
     board_t *starts = unpack_boards(starts_lohi, &nn);
-    int e = 0;
-    while (stop_tile > 1 && ((int64_t)1 << e) < stop_tile && e < 31) e++;
     from_job_t job = {net, depth, &next, nn, seed, starts, maxtile, moves, score, seen, 0, 0, NULL, NULL, NULL, NULL, NULL,
-                      stop_tile > 1 ? e : 0, secs};
+                      stop_scale > 0 ? stop_scale : 0, secs, end};
     run_workers(from_worker, &job, threads);
     free(starts);
 }

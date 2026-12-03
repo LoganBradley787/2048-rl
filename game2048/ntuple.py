@@ -274,7 +274,7 @@ def lib() -> ctypes.CDLL:
     L.nt_get_heur_schedule.argtypes = [vp, P(ctypes.c_int64), P(i32), P(f64)]
     L.nt_get_heur_schedule.restype = i32
     L.nt_play_boards_stop.argtypes = [vp, P(u64), ctypes.c_long, i32, i32, u64, ctypes.c_int64, P(i32),
-                                      P(ctypes.c_int64), P(i32), P(ctypes.c_uint32), P(f64)]
+                                      P(ctypes.c_int64), P(i32), P(ctypes.c_uint32), P(f64), P(u64)]
     L.nt_heur_new_game.argtypes = [vp]
     L.nt_heur_game_sym.argtypes, L.nt_heur_game_sym.restype = [vp], i32
     L.nt_heur_score.argtypes, L.nt_heur_score.restype = [u64, u64], f64
@@ -1274,28 +1274,37 @@ class NTupleNet:
                 "boards": boards}
 
     def play_boards(self, starts, depth: int = 0, threads: int = 1, seed: int = 0, stop_tile: int = 0,
-                    timed: bool = False) -> dict:
+                    timed: bool = False, ends: bool = False) -> dict:
         """From each start board (bitboards or an (n, 4, 4) grid array), play to the end with
         this network's settings (search depth, downgrading, endgame tables). Returns per game
         `max_tile`, `score` (points from the start board on), `moves`, and `seen`: bit e set
         when a tile 2^e was on the board at some point (for milestones such as a 32768 made
-        beside a 65536). stop_tile: a game ends as soon as it holds a tile this large (0 = never;
-        one leg of the late game). timed: also `seconds`, each game's CPU time on its thread."""
+        beside a 65536). stop_tile: a game ends as soon as its tile set (`board_scale`) reaches
+        this (0 = never; one leg of the late game): 65536 = holds a 65536 or larger, 98304 = a
+        65536 and a 32768. timed: also `seconds`, each game's CPU time on its thread. ends: also
+        `end_boards`, each game's last board as an (n, 4, 4) grid of exponents."""
         packed, n = starts if isinstance(starts, tuple) else pack_starts(starts)
         tile, moves = (ctypes.c_int32 * max(1, n))(), (ctypes.c_int32 * max(1, n))()
         score = (ctypes.c_int64 * max(1, n))()
         seen = (ctypes.c_uint32 * max(1, n))()
         out = [("max_tile", tile), ("score", score), ("moves", moves), ("seen", seen)]
-        if stop_tile or timed:
+        if stop_tile or timed or ends:
             secs = (ctypes.c_double * max(1, n))()
+            end = (ctypes.c_uint64 * max(2, 2 * n))()
             self._lib.nt_play_boards_stop(self._h, packed, n, int(depth), threads, seed & 0xFFFFFFFFFFFFFFFF,
-                                          int(stop_tile), tile, score, moves, seen, secs if timed else None)
+                                          int(stop_tile), tile, score, moves, seen, secs if timed else None,
+                                          end if ends else None)
             if timed:
                 out.append(("seconds", secs))
         else:
             self._lib.nt_play_boards(self._h, packed, n, int(depth), threads, seed & 0xFFFFFFFFFFFFFFFF, tile, score,
                                      moves, seen)
-        return {k: np.ctypeslib.as_array(v)[:n].copy() for k, v in out}
+        res = {k: np.ctypeslib.as_array(v)[:n].copy() for k, v in out}
+        if ends:
+            raw = np.ctypeslib.as_array(end)[:2 * n]
+            res["end_boards"] = np.stack([from_bits(int(raw[2 * i]) | (int(raw[2 * i + 1]) << 64)) for i in range(n)]) \
+                if n else np.zeros((0, 4, 4), np.uint8)
+        return res
 
     def play_trace(self, game: int, depth: int = 1, cutoff: float = 0.0, seed: int = 0,
                    max_boards: int = 200_000) -> dict:

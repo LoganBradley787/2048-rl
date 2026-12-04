@@ -260,7 +260,8 @@ typedef struct net {
     int orig[MAX_PATTERNS][MAX_LEN];
     int cells[MAX_PATTERNS][8][MAX_LEN];
     uint8_t shuf[MAX_PATTERNS][MAX_LEN][16];   /* shuf[k][j][s] = cells[k][s][j]: byte shuffles for the vector path */
-    uint8_t pair[MAX_PATTERNS][48];            /* 6-cell patterns: cells (0,1), (2,3), (4,5) of each symmetry, side by side */
+    uint8_t quad[MAX_PATTERNS][32];            /* 6-cell patterns: cells 0-3 of symmetries 0-3, then of 4-7 */
+    uint8_t pair45[MAX_PATTERNS][16];          /* ... and cells (4,5) of each symmetry, side by side */
     size_t size[MAX_PATTERNS];
     /* One table per stage and pattern. A plain stage's table is its weights. A temporal coherence stage's
      * table holds a record of four floats per entry: weight, sum of errors, sum of absolute errors, unused;
@@ -438,7 +439,10 @@ static net_t *net_alloc(const int *cells_flat, const int *lens, int K, int tc_st
             for (int s = 0; s < 16; s++) net->shuf[k][j][s] = s < 8 ? (uint8_t)net->cells[k][s][j] : 0x80;
         if (n == 6)
             for (int s = 0; s < 8; s++)
-                for (int j = 0; j < 6; j++) net->pair[k][16 * (j / 2) + 2 * s + (j & 1)] = (uint8_t)net->cells[k][s][j];
+                for (int j = 0; j < 6; j++) {
+                    if (j < 4) net->quad[k][16 * (s / 4) + 4 * (s % 4) + j] = (uint8_t)net->cells[k][s][j];
+                    else net->pair45[k][2 * s + (j & 1)] = (uint8_t)net->cells[k][s][j];
+                }
         net->size[k] = 1;
         for (int j = 0; j < n; j++) net->size[k] *= RADIX;
         for (int st = 0; st < net->n_stages; st++) {
@@ -571,48 +575,56 @@ static inline void unpack_cells(board_t b, uint8_t *c) {
 #endif
 }
 
-static inline void cells_indices(const net_t *net, const uint8_t *c, int st, uint32_t *idx) {
-    const int sh = stage_shift(net, st);
+static inline void pattern_indices(const net_t *net, const uint8_t *c, uint32_t *idx) {
 #ifdef NT_SIMD
-    _Static_assert(RADIX == 18, "the shifts below multiply by 18");
+    _Static_assert(RADIX == 18, "the multipliers below are 18 and 18 * 18");
     const __m128i bytes = _mm_loadu_si128((const __m128i *)c);
     const __m256i both = _mm256_broadcastsi128_si256(bytes);
-    const __m256i w18 = _mm256_set1_epi16(0x0112), w324 = _mm256_set1_epi32(RADIX * RADIX);
+    const __m256i w18 = _mm256_set1_epi16(0x0112), w324_1 = _mm256_set1_epi32(0x00010144), w324 = _mm256_set1_epi32(RADIX * RADIX);
     for (int k = 0; k < net->K; k++) {
         __m256i acc = _mm256_setzero_si256();
         if (net->len[k] == 6) {
-            /* two cells at a time: a*18 + b for cells (0,1) and (2,3) of the 8 symmetries
-             * in one multiply-add, (4,5) in another, then (p0*324 + p1)*324 + p2 */
-            __m256i p01 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(both, _mm256_loadu_si256((const __m256i *)net->pair[k])), w18);
-            __m128i p2 = _mm_maddubs_epi16(_mm_shuffle_epi8(bytes, _mm_loadu_si128((const __m128i *)(net->pair[k] + 32))),
+            /* a*18 + b for cells (0,1) and (2,3) of every symmetry in one multiply-add, the two side by side so that
+             * a second one gives (0,1)*324 + (2,3); then times 324 plus cells (4,5) */
+            __m256i q = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(both, _mm256_loadu_si256((const __m256i *)net->quad[k])),
+                                                               w18), w324_1);
+            __m128i p2 = _mm_maddubs_epi16(_mm_shuffle_epi8(bytes, _mm_loadu_si128((const __m128i *)net->pair45[k])),
                                            _mm256_castsi256_si128(w18));
-            acc = _mm256_cvtepu16_epi32(_mm256_castsi256_si128(p01));
-            acc = _mm256_add_epi32(_mm256_mullo_epi32(acc, w324), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(p01, 1)));
-            acc = _mm256_add_epi32(_mm256_mullo_epi32(acc, w324), _mm256_cvtepu16_epi32(p2));
+            acc = _mm256_add_epi32(_mm256_mullo_epi32(q, w324), _mm256_cvtepu16_epi32(p2));
         } else for (int j = 0; j < net->len[k]; j++) {
             __m128i pick = _mm_shuffle_epi8(bytes, _mm_loadu_si128((const __m128i *)net->shuf[k][j]));
             acc = _mm256_add_epi32(_mm256_add_epi32(_mm256_slli_epi32(acc, 4), _mm256_slli_epi32(acc, 1)),
                                    _mm256_cvtepu8_epi32(pick));
         }
         _mm256_storeu_si256((__m256i *)(idx + 8 * k), acc);
-        const float *w = net->w[st][k];
-        if (sh) for (int s = 0; s < 8; s++) __builtin_prefetch(&w[(size_t)idx[8 * k + s] << 2]);
-        else for (int s = 0; s < 8; s++) __builtin_prefetch(&w[idx[8 * k + s]]);
     }
 #else
     int f = 0;
     for (int k = 0; k < net->K; k++) {
         const int n = net->len[k];
-        const float *w = net->w[st][k];
         for (int s = 0; s < 8; s++) {
             const int *cells = net->cells[k][s];
             uint32_t i = 0;
             for (int j = 0; j < n; j++) i = i * RADIX + c[cells[j]];
-            __builtin_prefetch(&w[(size_t)i << sh]);
             idx[f++] = i;
         }
     }
 #endif
+}
+
+/* The entries of stage st at these indices requested from memory. */
+static inline void request_entries(const net_t *net, int st, const uint32_t *idx) {
+    const int sh = stage_shift(net, st);
+    for (int k = 0; k < net->K; k++) {
+        const float *w = net->w[st][k];
+        if (sh) for (int s = 0; s < 8; s++) __builtin_prefetch(&w[(size_t)idx[8 * k + s] << 2]);
+        else for (int s = 0; s < 8; s++) __builtin_prefetch(&w[idx[8 * k + s]]);
+    }
+}
+
+static inline void cells_indices(const net_t *net, const uint8_t *c, int st, uint32_t *idx) {
+    pattern_indices(net, c, idx);
+    request_entries(net, st, idx);
 }
 
 /* The entries of one stage at these indices, added in order: pattern by pattern, symmetry by symmetry. */
@@ -2891,7 +2903,7 @@ int nt_get_heur_schedule(void *p, int64_t *scale, int *depth, double *cutoff) {
 }
 
 /* best_move's search at depth 0 on the tables alone (b the root board, real the board played): every legal move's
- * afterstate is indexed and its entries prefetched first, then each is summed in net_value's order, so the lookups
+ * afterstate is indexed and its entries requested first, then each is summed in net_value's order, so the lookups
  * of all of them are in flight together: chance_node's values at depth 0, the same move. The leaf table is left
  * out: a root's afterstates are almost never met again (2 hits in 5.4 million on whole games), and a cached
  * value is the same number. */
@@ -2899,9 +2911,13 @@ static int best_leaf(const net_t *net, board_t b, board_t real) {
     board_t a[4];
     int r[4], st[4], ok[4];
     uint32_t idx[4][MAX_PATTERNS * 8];
+    const board_t t = transpose(b);                            /* up and down turn the same board */
+    a[0] = transpose(slide_left(t, &r[0]));
+    a[1] = slide_right(b, &r[1]);
+    a[2] = transpose(slide_right(t, &r[2]));
+    a[3] = slide_left(b, &r[3]);
     for (int d = 0; d < 4; d++) {
         int rr;
-        a[d] = do_move(b, d, &r[d]);
         ok[d] = a[d] != b && (b == real || do_move(real, d, &rr) != real);   /* not legal on the twin only */
         if (!ok[d]) continue;
         uint8_t cc[16];

@@ -2728,19 +2728,38 @@ static int fast_gather(void) {
 static int fast_gather(void) { return 0; }
 #endif
 
-static double heur_chance(search_ctx_t *c, const heur_t *h, board_t after, int depth, double prob);
+static double heur_node(search_ctx_t *c, const heur_t *h, board_t after, int depth, double prob);
 
-/* A spawned board b with moves a (a[d] == b: not legal): its best move's value at depth, or lost. */
+/* A spawned board b with moves a (a[d] == b: not legal): its best move's value at depth (>= 1, the probability
+ * rounded as heur_chance rounds it and not below the cutoff), or lost. */
 static double heur_max(search_ctx_t *c, const heur_t *h, board_t b, const board_t a[4], int depth, double prob) {
     double best = h->lost;
     int any = 0;
     for (int d = 0; d < 4; d++)
-        if (a[d] != b) heur_take(heur_chance(c, h, a[d], depth, prob), &best, &any);
+        if (a[d] != b) heur_take(heur_node(c, h, a[d], depth, prob), &best, &any);
     return best;
 }
 
+/* The best of spawned board (i, v)'s moves when they all end in leaves, read off the spawn node's moved boards
+ * (as heur_spawns1 does), or lost. */
+static inline double hlines_best(const hlines_t *L, const hspawn_t *s, const heur_t *h, int i, int v) {
+    int y = i >> 2, x = i & 3;
+    unsigned ox = ~(1u << x), oy = ~(1u << y);
+    uint32_t rv = s->row[y] | (uint32_t)v << (CB * x), cv = s->col[x] | (uint32_t)v << (CB * y);
+    const rowent_t *re = &rowtab[rv], *ce = &rowtab[cv];
+    int g0 = (ce->left != cv) | ((L->moved[0] & ox) != 0), g1 = (re->right != rv) | ((L->moved[1] & oy) != 0);
+    int g2 = (ce->right != cv) | ((L->moved[2] & ox) != 0), g3 = (re->left != rv) | ((L->moved[3] & oy) != 0);
+    int64_t bp = INT64_MIN;
+    if (g0) { int64_t p = hlines_points(L, 0, x, ce->left); bp = p > bp ? p : bp; }
+    if (g1) { int64_t p = hlines_points(L, 1, y, re->right); bp = p > bp ? p : bp; }
+    if (g2) { int64_t p = hlines_points(L, 2, x, ce->right); bp = p > bp ? p : bp; }
+    if (g3) { int64_t p = hlines_points(L, 3, y, re->left); bp = p > bp ? p : bp; }
+    return (g0 | g1 | g2 | g3) ? (double)bp : h->lost;
+}
+
 /* The sum over the spawns of a spawn node deeper down, its children searched to depth. Spawn k (cell by cell, the
- * 2 then the 4) has its moves made, and their table entries fetched, while spawn k - 1 is searched. */
+ * 2 then the 4) has its moves made, and their table entries fetched, while spawn k - 1 is searched. When a 4's
+ * chance is below the cutoff, a 4's moves are leaves: their best is read off line by line (hlines_best) instead. */
 static double heur_spawns(search_ctx_t *c, const heur_t *h, board_t after, unsigned free_mask, int depth,
                           double p2, double p4) {
     hspawn_t s;
@@ -2748,10 +2767,18 @@ static double heur_spawns(search_ctx_t *c, const heur_t *h, board_t after, unsig
     int cells[16], n = 0;
     for (unsigned m = free_mask; m; m &= m - 1) cells[n++] = __builtin_ctz(m);
     n *= 2;
+    int leaf4 = h->cutoff > 0.0 && (double)(float)p4 < h->cutoff;
+    hlines_t L;
+    if (leaf4) hlines_init(&L, &s);
+    if (h->cutoff > 0.0) {   /* as heur_chance rounds them: p2 is not below the cutoff, nor p4 unless leaf4 */
+        p2 = (double)(float)p2;
+        p4 = (double)(float)p4;
+    }
     board_t kid[2], ka[2][4];
     double sum = 0.0;
     for (int k = 0; k < n; k++) {
         for (int j = k == 0 ? 0 : k + 1; j <= k + 1 && j < n; j++) {     /* spawn 0 first, then always the next */
+            if (leaf4 && (j & 1)) continue;
             board_t tb, *a = ka[j & 1];
             hspawn_kid(&s, cells[j >> 1], 1 + (j & 1), &kid[j & 1], &tb, &a[0], &a[1], &a[2], &a[3]);
             a[0] = a[0] == tb ? kid[j & 1] : transpose(a[0]);
@@ -2760,6 +2787,7 @@ static double heur_spawns(search_ctx_t *c, const heur_t *h, board_t after, unsig
                 for (int d = 0; d < 4; d++)
                     if (a[d] != kid[j & 1]) __builtin_prefetch(&c->tt[tt_hash(c, a[d] | h->tag)]);
         }
+        if (leaf4 && (k & 1)) { sum += 0.1 * hlines_best(&L, &s, h, cells[k >> 1], 2); continue; }
         sum += (k & 1 ? 0.1 : 0.9) * heur_max(c, h, kid[k & 1], ka[k & 1], depth, k & 1 ? p4 : p2);
     }
     return sum;
@@ -2777,25 +2805,32 @@ static double heur_chance(search_ctx_t *c, const heur_t *h, board_t after, int d
         if (prob < h->cutoff) depth = 0;
     }
     if (depth == 0) return heur_leaf(c, after);
+    return heur_node(c, h, after, depth, prob);
+}
+
+/* heur_chance at depth >= 1, the probability rounded and not below the cutoff. A pruned node's value, its score,
+ * is not kept in the table (scoring again is as quick, and it would push out a searched value). */
+static double heur_node(search_ctx_t *c, const heur_t *h, board_t after, int depth, double prob) {
     board_t key = after | h->tag;
     tt_entry_t *e = c->tt ? &c->tt[tt_hash(c, key)] : NULL;
     if (e && e->key == key && e->depth == depth + 1 && (h->cutoff <= 0.0 || e->prob == (float)prob)) return e->val;
-    double v;
     /* a score is finite: with pass = -inf every node is searched, and its own score is not needed */
-    if (h->pass == -HUGE_VAL || (v = heur_score(after)) >= h->pass) {
-        unsigned free_mask = empty_cells(after);
-        int empty = __builtin_popcount(free_mask);
-        double p2 = prob * 0.9 / empty;
-        /* the spawns' moves are all leaves: at depth 1, or when even a 2's chance is below the cutoff */
-        double sum = depth == 1 || (h->cutoff > 0.0 && (double)(float)p2 < h->cutoff)
-                         ? (
-#ifdef NT_SIMD
-                            h->gather ? heur_spawns1_gather(h, after, free_mask) :
-#endif
-                            heur_spawns1(h, after, free_mask))
-                         : heur_spawns(c, h, after, free_mask, depth - 1, p2, prob * 0.1 / empty);
-        v = sum / empty;
+    if (h->pass != -HUGE_VAL) {
+        double v = heur_score(after);
+        if (v < h->pass) return v;
     }
+    unsigned free_mask = empty_cells(after);
+    int empty = __builtin_popcount(free_mask);
+    double p2 = prob * 0.9 / empty;
+    /* the spawns' moves are all leaves: at depth 1, or when even a 2's chance is below the cutoff */
+    double sum = depth == 1 || (h->cutoff > 0.0 && (double)(float)p2 < h->cutoff)
+                     ? (
+#ifdef NT_SIMD
+                        h->gather ? heur_spawns1_gather(h, after, free_mask) :
+#endif
+                        heur_spawns1(h, after, free_mask))
+                     : heur_spawns(c, h, after, free_mask, depth - 1, p2, prob * 0.1 / empty);
+    double v = sum / empty;
     if (e) {
         e->key = key;
         e->depth = (uint8_t)(depth + 1);

@@ -9,6 +9,7 @@
 
 #include <math.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,7 @@
 #include <sys/mman.h>
 #if defined(__AVX2__) && defined(__BMI2__)
 #include <immintrin.h>
+#include <cpuid.h>
 #define NT_SIMD 1                /* x86-64 with AVX2: the 8 symmetric samples of a pattern are indexed at once */
 #endif
 
@@ -85,15 +87,24 @@ static void init_tables(void) {
     pthread_mutex_unlock(&tables_lock);
 }
 
-/* Two rounds of masked swaps: cells 1-4, 3-6, 9-12, 11-14 (within each 2x2 block),
- * then the top-right 2x2 block with the bottom-left one. */
+/* With AVX2: the cells spread to bytes, the bytes turned with one shuffle, the cells packed again (bits above the
+ * 16 cells kept as they are). Otherwise two rounds of masked swaps: cells 1-4, 3-6, 9-12, 11-14 (within each 2x2
+ * block), then the top-right 2x2 block with the bottom-left one. The same board either way. */
 static inline board_t transpose(board_t x) {
+#ifdef NT_SIMD
+    const uint64_t five = 0x1F1F1F1F1F1F1F1FULL;
+    __m128i c = _mm_set_epi64x((long long)_pdep_u64((uint64_t)(x >> 40), five), (long long)_pdep_u64((uint64_t)x, five));
+    c = _mm_shuffle_epi8(c, _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15));
+    uint64_t lo = _pext_u64((uint64_t)_mm_cvtsi128_si64(c), five), hi = _pext_u64((uint64_t)_mm_extract_epi64(c, 1), five);
+    return mk(lo | hi << 40, hi >> 24 | (hi64(x) & ~0xFFFFULL));
+#else
     const board_t m1 = put(CMASK, 1) | put(CMASK, 3) | put(CMASK, 9) | put(CMASK, 11);
     const board_t m2 = put(CMASK, 2) | put(CMASK, 3) | put(CMASK, 6) | put(CMASK, 7);
     board_t t = ((x >> (3 * CB)) ^ x) & m1;
     x ^= t ^ (t << (3 * CB));
     t = ((x >> (6 * CB)) ^ x) & m2;
     return x ^ t ^ (t << (6 * CB));
+#endif
 }
 
 static inline board_t slide_left(board_t b, int *reward) {
@@ -129,6 +140,36 @@ static inline board_t do_move(board_t b, int dir, int *reward) {
     }
 }
 
+#ifdef NT_SIMD
+static inline __m128i cell_bytes(board_t b) {          /* cell i in byte i */
+    return _mm_set_epi64x((long long)_pdep_u64((uint64_t)(b >> 40), 0x1F1F1F1F1F1F1F1FULL),
+                          (long long)_pdep_u64((uint64_t)b, 0x1F1F1F1F1F1F1F1FULL));
+}
+
+/* Bit v set when some cell holds v (bit 0: an empty cell). */
+static inline uint32_t cells_present(board_t b) {
+    const __m128i c = cell_bytes(b);
+    const __m256i one = _mm256_set1_epi32(1);
+    __m256i m = _mm256_or_si256(_mm256_sllv_epi32(one, _mm256_cvtepu8_epi32(c)),
+                                _mm256_sllv_epi32(one, _mm256_cvtepu8_epi32(_mm_unpackhi_epi64(c, c))));
+    __m128i x = _mm_or_si128(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
+    x = _mm_or_si128(x, _mm_shuffle_epi32(x, 0x4E));
+    x = _mm_or_si128(x, _mm_shuffle_epi32(x, 0xB1));
+    return (uint32_t)_mm_cvtsi128_si32(x);
+}
+
+static inline int count_empty(board_t b) {
+    return __builtin_popcount((unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(cell_bytes(b), _mm_setzero_si128())));
+}
+
+static inline int max_exp(board_t b) { return 31 - __builtin_clz(cells_present(b) | 1u); }
+#else
+static inline uint32_t cells_present(board_t b) {
+    uint32_t m = 0;
+    for (int i = 0; i < 16; i++) m |= 1u << cell(b, i);
+    return m;
+}
+
 static inline int count_empty(board_t b) {
     int n = 0;
     for (int i = 0; i < 16; i++) n += cell(b, i) == 0;
@@ -143,6 +184,7 @@ static inline int max_exp(board_t b) {
     }
     return m;
 }
+#endif
 
 static inline uint64_t rng_next(uint64_t *s) {  /* splitmix64 */
     uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
@@ -277,14 +319,7 @@ static inline tt_entry_t *leaf_slot(const search_ctx_t *c, board_t b) {
 /* Which tiles are on the board: the sum of the distinct tile values present. A
  * boundary is compared with it, so 16384 means "holds a 16384 or larger" and
  * 49152 "holds a 32768 and a 16384, or larger" (the convention of Guei et al.). */
-static inline int64_t board_scale(board_t b) {
-    int64_t m = 0;
-    for (int i = 0; i < 16; i++) {
-        int v = (int)cell(b, i);
-        if (v) m |= (int64_t)1 << v;
-    }
-    return m;
-}
+static inline int64_t board_scale(board_t b) { return (int64_t)(cells_present(b) & ~1u); }
 
 static inline int stage_of(board_t b, const int64_t *bounds, int n_bounds) {
     if (n_bounds == 0) return 0;
@@ -1123,17 +1158,24 @@ static double max_node(search_ctx_t *c, board_t b, int depth, double prob) {
  * have seen far more training. Used at the search root only, for choosing the
  * move, once the board holds the network's threshold tile. */
 static board_t downgrade(board_t b) {
-    unsigned present = 0;
-    for (int i = 0; i < 16; i++) present |= 1u << cell(b, i);
-    int gap = max_exp(b) - 1;
+    unsigned present = cells_present(b);
+    int gap = 30 - __builtin_clz(present | 1u);              /* below the largest tile */
     while (gap >= 1 && ((present >> gap) & 1)) gap--;
     if (gap < 1) return b;
+#ifdef NT_SIMD
+    __m128i c = cell_bytes(b);
+    c = _mm_add_epi8(c, _mm_cmpgt_epi8(c, _mm_set1_epi8((char)gap)));   /* -1 on every cell above the gap */
+    return mk(_pext_u64((uint64_t)_mm_cvtsi128_si64(c), 0x1F1F1F1F1F1F1F1FULL) |
+                  _pext_u64((uint64_t)_mm_extract_epi64(c, 1), 0x1F1F1F1F1F1F1F1FULL) << 40,
+              _pext_u64((uint64_t)_mm_extract_epi64(c, 1), 0x1F1F1F1F1F1F1F1FULL) >> 24);
+#else
     board_t out = 0;
     for (int i = 0; i < 16; i++) {
         int v = cell(b, i);
         out |= put(v > gap ? v - 1 : v, i);
     }
     return out;
+#endif
 }
 
 void nt_downgrade(uint64_t lo, uint64_t hi, uint64_t *out_lo, uint64_t *out_hi) {
@@ -2349,12 +2391,30 @@ static void heur_init(void) {
     }
 }
 
+#ifdef NT_SIMD
+/* b's rows (lanes 0-3) and columns (lanes 4-7) as lines of four, their first cell in the low bits */
+static inline __m256i board_lines(board_t b) {
+    const __m128i c = cell_bytes(b);
+    const __m128i t = _mm_shuffle_epi8(c, _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15));
+    const __m256i pairs = _mm256_maddubs_epi16(_mm256_set_m128i(t, c), _mm256_set1_epi16(0x2001));   /* c0 + 32 c1 */
+    return _mm256_madd_epi16(pairs, _mm256_set1_epi32(0x04000001));                                    /* + 1024 (...) */
+}
+#endif
+
 static inline __attribute__((always_inline)) int64_t heur_points(board_t b) {
+#ifdef NT_SIMD
+    uint32_t l[8];
+    _mm256_storeu_si256((__m256i *)l, board_lines(b));
+    int64_t s = 0;
+    for (int r = 0; r < 4; r++) s += heur_line[l[r]] + heur_line[l[4 + r]];
+    return s;
+#else
     board_t t = transpose(b);
     int64_t s = 0;
     for (int r = 0; r < 4; r++)
         s += heur_line[(uint32_t)(b >> (ROW_BITS * r)) & ROW_MASK] + heur_line[(uint32_t)(t >> (ROW_BITS * r)) & ROW_MASK];
     return s;
+#endif
 }
 
 static inline double heur_score(board_t b) { return (double)heur_points(b); }
@@ -2404,7 +2464,7 @@ int nt_heur_orient(uint64_t lo, uint64_t hi, uint64_t *out_lo, uint64_t *out_hi)
  * node whose own score is below `pass` is not searched further (his pruning; -inf = off). Values share the
  * transposition table with the network's under a tag in the key's unused top bits, which also names pass and
  * lost when they depend on the root. Leaves, whose value is their score alone, have a table of their own. */
-typedef struct { board_t tag; double pass, lost, cutoff; } heur_t;
+typedef struct { board_t tag; double pass, lost, cutoff; int gather; } heur_t;   /* gather: see fast_gather */
 
 /* The tag bits a search's cutoff adds (0: none, the tags of old): bits 88..119 the cutoff as a float. Values
  * searched under another cutoff never answer for these. */
@@ -2457,9 +2517,15 @@ static inline void hspawn_init(hspawn_t *s, board_t after) {
     s->after = after;
     s->t = transpose(after);
     s->l = s->r = s->u = s->d = 0;
+#ifdef NT_SIMD
+    _Static_assert(offsetof(hspawn_t, col) == offsetof(hspawn_t, row) + 4 * sizeof(uint32_t), "row, col side by side");
+    _mm256_storeu_si256((__m256i *)s->row, board_lines(after));
+#endif
     for (int i = 0; i < 4; i++) {
+#ifndef NT_SIMD
         s->row[i] = (uint32_t)(after >> (ROW_BITS * i)) & ROW_MASK;
         s->col[i] = (uint32_t)(s->t >> (ROW_BITS * i)) & ROW_MASK;
+#endif
         s->l |= (board_t)rowtab[s->row[i]].left << (ROW_BITS * i);
         s->r |= (board_t)rowtab[s->row[i]].right << (ROW_BITS * i);
         s->u |= (board_t)rowtab[s->col[i]].left << (ROW_BITS * i);
@@ -2501,6 +2567,23 @@ typedef struct {
 
 static inline void hlines_init(hlines_t *L, const hspawn_t *s) {
     const board_t m[4] = {s->u, s->r, s->d, s->l};
+#ifdef NT_SIMD
+    const __m128i srow = _mm_loadu_si128((const __m128i *)s->row), scol = _mm_loadu_si128((const __m128i *)s->col);
+    for (int k = 0; k < 4; k++) {
+        const __m256i ln = board_lines(m[k]);
+        const __m128i rows = _mm256_castsi256_si128(ln);
+        _mm_storeu_si128((__m128i *)L->row[k], rows);
+        _mm_storeu_si128((__m128i *)L->col[k], _mm256_extracti128_si256(ln, 1));
+        int64_t p = 0;
+        for (int i = 0; i < 4; i++) {
+            L->rp[k][i] = heur_line[L->row[k][i]];
+            L->cp[k][i] = heur_line[L->col[k][i]];
+            p += L->rp[k][i] + L->cp[k][i];
+        }
+        L->pts[k] = p;
+        L->moved[k] = ~(unsigned)_mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(rows, k & 1 ? srow : scol))) & 15u;
+    }
+#else
     for (int k = 0; k < 4; k++) {
         board_t t = transpose(m[k]);
         int64_t p = 0;
@@ -2516,6 +2599,7 @@ static inline void hlines_init(hlines_t *L, const hspawn_t *s) {
         L->pts[k] = p;
         L->moved[k] = moved;
     }
+#endif
 }
 
 /* The score of moved board k with its line r replaced by nr (a column unchanged scores as before). */
@@ -2557,6 +2641,80 @@ static inline double heur_spawns1(const heur_t *h, board_t after, unsigned free_
     }
     return sum;
 }
+
+#ifdef NT_SIMD
+/* heur_spawns1 with the four moves side by side in 32-bit lanes (a board's points are within +-2^30, and so is every
+ * partial sum: the same integers), their 20 line scores gathered at once: lanes 0-3 (4-7) of a 256-bit vector are
+ * moves 0 and 1 (2 and 3), cross line j in lane j. Faster where gathering is (see fast_gather), slower elsewhere. */
+static double heur_spawns1_gather(const heur_t *h, board_t after, unsigned free_mask) {
+    hspawn_t s;
+    hspawn_init(&s, after);
+    hlines_t L;
+    hlines_init(&L, &s);
+    double sum = 0.0;
+    const __m256i col01 = _mm256_loadu_si256((const __m256i *)L.col[0]), col23 = _mm256_loadu_si256((const __m256i *)L.col[2]);
+    const __m256i cp01 = _mm256_loadu_si256((const __m256i *)L.cp[0]), cp23 = _mm256_loadu_si256((const __m256i *)L.cp[2]);
+    const __m256i cellsh = _mm256_setr_epi32(0, CB, 2 * CB, 3 * CB, 0, CB, 2 * CB, 3 * CB), m31 = _mm256_set1_epi32(CMASK);
+    const __m256i lo4 = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1), hi4 = _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3);
+    const __m128i pts = _mm_setr_epi32((int)L.pts[0], (int)L.pts[1], (int)L.pts[2], (int)L.pts[3]);
+    const __m128i moved = _mm_setr_epi32((int)L.moved[0], (int)L.moved[1], (int)L.moved[2], (int)L.moved[3]);
+    for (unsigned m = free_mask; m; m &= m - 1) {
+        int i = __builtin_ctz(m), y = i >> 2, x = i & 3;
+        /* moves 0 and 2 (up, down) replace their turned line x, moves 1 and 3 (right, left) their line y */
+        const __m256i sh = _mm256_setr_epi32(CB * x, CB * x, CB * x, CB * x, CB * y, CB * y, CB * y, CB * y);
+        const __m256i keep = _mm256_andnot_si256(_mm256_sllv_epi32(m31, sh), _mm256_set1_epi32(-1));
+        const __m256i k01 = _mm256_and_si256(col01, keep), k23 = _mm256_and_si256(col23, keep);
+        const __m128i base = _mm_sub_epi32(pts, _mm_setr_epi32(L.rp[0][x], L.rp[1][y], L.rp[2][x], L.rp[3][y]));
+        /* lanes whose move changes no line but the spawned one: all ones */
+        const __m128i other = _mm_cmpeq_epi32(_mm_and_si128(moved, _mm_setr_epi32((int)~(1u << x), (int)~(1u << y),
+                                                                                  (int)~(1u << x), (int)~(1u << y))),
+                                              _mm_setzero_si128());
+        for (int v = 1; v <= 2; v++) {
+            uint32_t rv = s.row[y] | (uint32_t)v << (CB * x), cv = s.col[x] | (uint32_t)v << (CB * y);
+            const rowent_t *re = &rowtab[rv], *ce = &rowtab[cv];
+            const __m128i nr = _mm_setr_epi32((int)ce->left, (int)re->right, (int)ce->right, (int)re->left);
+            /* not legal: the move changes neither the spawned line nor another one */
+            const __m128i still = _mm_and_si128(_mm_cmpeq_epi32(nr, _mm_setr_epi32((int)cv, (int)rv, (int)cv, (int)rv)), other);
+            const __m256i nrw = _mm256_castsi128_si256(nr);
+            const __m256i n01 = _mm256_permutevar8x32_epi32(nrw, lo4), n23 = _mm256_permutevar8x32_epi32(nrw, hi4);
+            const __m256i i01 = _mm256_or_si256(k01, _mm256_sllv_epi32(_mm256_and_si256(_mm256_srlv_epi32(n01, cellsh), m31), sh));
+            const __m256i i23 = _mm256_or_si256(k23, _mm256_sllv_epi32(_mm256_and_si256(_mm256_srlv_epi32(n23, cellsh), m31), sh));
+            const __m256i d01 = _mm256_sub_epi32(_mm256_i32gather_epi32(heur_line, i01, 4), cp01);
+            const __m256i d23 = _mm256_sub_epi32(_mm256_i32gather_epi32(heur_line, i23, 4), cp23);
+            const __m256i t = _mm256_hadd_epi32(d01, d23);      /* move, half: [0a 0b 2a 2b | 1a 1b 3a 3b] */
+            const __m128i cs = _mm_shuffle_epi32(_mm_hadd_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1)),
+                                                 _MM_SHUFFLE(3, 1, 2, 0));   /* [0 2 1 3] -> [0 1 2 3] */
+            const __m128i p = _mm_add_epi32(_mm_add_epi32(base, _mm_i32gather_epi32(heur_line, nr, 4)), cs);
+            double best = h->lost;
+            if (_mm_movemask_ps(_mm_castsi128_ps(still)) != 15) {
+                __m128i q = _mm_blendv_epi8(p, _mm_set1_epi32(INT32_MIN), still);
+                q = _mm_max_epi32(q, _mm_shuffle_epi32(q, _MM_SHUFFLE(1, 0, 3, 2)));
+                q = _mm_max_epi32(q, _mm_shuffle_epi32(q, _MM_SHUFFLE(2, 3, 0, 1)));
+                best = (double)_mm_cvtsi128_si32(q);
+            }
+            sum += (v == 1 ? 0.9 : 0.1) * best;
+        }
+    }
+    return sum;
+}
+
+/* Whether this thread runs on a core that gathers fast, for heur_spawns1_gather: a performance core of an Intel
+ * hybrid processor (cpuid leaf 0x1A; asked once a move, as threads move between cores). On its efficient cores, and
+ * on processors not known to gather fast (some pay for a mitigation), single loads win. Either way, the same sums. */
+static int cpu_hybrid;
+static pthread_once_t cpu_hybrid_once = PTHREAD_ONCE_INIT;
+static void cpu_hybrid_init(void) {
+    unsigned a, b, c, d;
+    cpu_hybrid = __get_cpuid_max(0, NULL) >= 0x1A && __get_cpuid_count(7, 0, &a, &b, &c, &d) && ((d >> 15) & 1);
+}
+static int fast_gather(void) {
+    unsigned a, b, c, d;
+    pthread_once(&cpu_hybrid_once, cpu_hybrid_init);
+    return cpu_hybrid && __get_cpuid_count(0x1A, 0, &a, &b, &c, &d) && (a >> 24) == 0x40;
+}
+#else
+static int fast_gather(void) { return 0; }
+#endif
 
 static double heur_chance(search_ctx_t *c, const heur_t *h, board_t after, int depth, double prob);
 
@@ -2618,7 +2776,11 @@ static double heur_chance(search_ctx_t *c, const heur_t *h, board_t after, int d
         double p2 = prob * 0.9 / empty;
         /* the spawns' moves are all leaves: at depth 1, or when even a 2's chance is below the cutoff */
         double sum = depth == 1 || (h->cutoff > 0.0 && (double)(float)p2 < h->cutoff)
-                         ? heur_spawns1(h, after, free_mask)
+                         ? (
+#ifdef NT_SIMD
+                            h->gather ? heur_spawns1_gather(h, after, free_mask) :
+#endif
+                            heur_spawns1(h, after, free_mask))
                          : heur_spawns(c, h, after, free_mask, depth - 1, p2, prob * 0.1 / empty);
         v = sum / empty;
     }
@@ -2651,7 +2813,7 @@ static int heur_best(search_ctx_t *c, board_t b, int depth, double cutoff) {
     int s = heur_sym(c, b), top = max_exp(b);
     cutoff = cutoff > 0.0 ? (double)(float)cutoff : 0.0;      /* the cutoff the tag names, exactly */
     board_t extra = heur_tag_extra(cutoff);
-    heur_t h = {((board_t)0x80 << 120) | extra, -HUGE_VAL, -(double)(1 << 22), cutoff};
+    heur_t h = {((board_t)0x80 << 120) | extra, -HUGE_VAL, -(double)(1 << 22), cutoff, fast_gather()};
     if (c->net->heur_prune) {
         double ts = (double)((int64_t)top << top);
         /* 1: his small build's rule (prune unless the root scores below 0); 2: his big build's (prune only when the
@@ -2671,7 +2833,7 @@ static int heur_best(search_ctx_t *c, board_t b, int depth, double cutoff) {
         if (best < 0 || v > bestv) { bestv = v; best = d; }
     }
     if (c->net->heur_prune == 2 && best >= 0 && bestv < 0.0) {   /* big build: in trouble, search again unpruned */
-        heur_t h0 = {((board_t)0x80 << 120) | extra, -HUGE_VAL, -(double)(1 << 22), cutoff};
+        heur_t h0 = {((board_t)0x80 << 120) | extra, -HUGE_VAL, -(double)(1 << 22), cutoff, h.gather};
         best = -1;
         for (int d = 0; d < 4; d++) {
             int r;
@@ -2728,6 +2890,41 @@ int nt_get_heur_schedule(void *p, int64_t *scale, int *depth, double *cutoff) {
     return net->heur_sched_n;
 }
 
+/* best_move's search at depth 0 on the tables alone (b the root board, real the board played): every legal move's
+ * afterstate is indexed and its entries prefetched first, then each is summed in net_value's order, so the lookups
+ * of all of them are in flight together: chance_node's values at depth 0, the same move. The leaf table is left
+ * out: a root's afterstates are almost never met again (2 hits in 5.4 million on whole games), and a cached
+ * value is the same number. */
+static int best_leaf(const net_t *net, board_t b, board_t real) {
+    board_t a[4];
+    int r[4], st[4], ok[4];
+    uint32_t idx[4][MAX_PATTERNS * 8];
+    for (int d = 0; d < 4; d++) {
+        int rr;
+        a[d] = do_move(b, d, &r[d]);
+        ok[d] = a[d] != b && (b == real || do_move(real, d, &rr) != real);   /* not legal on the twin only */
+        if (!ok[d]) continue;
+        uint8_t cc[16];
+        unpack_cells(a[d], cc);
+        int s0 = 0;
+        if (net->n_bounds) {
+            int64_t scale = 0;
+            for (int i = 0; i < 16; i++) scale |= (int64_t)1 << cc[i];
+            while (s0 < net->n_bounds && (scale & ~(int64_t)1) >= net->bounds[s0]) s0++;
+        }
+        st[d] = s0;
+        cells_indices(net, cc, s0, idx[d]);
+    }
+    int best = -1;
+    double bestv = 0.0;
+    for (int d = 0; d < 4; d++) {
+        if (!ok[d]) continue;
+        double v = (double)r[d] + (double)sum_entries(net, st[d], idx[d]);
+        if (best < 0 || v > bestv) { bestv = v; best = d; }
+    }
+    return best;
+}
+
 static int best_move(search_ctx_t *c, board_t b, int depth) {
     int held = 0;
     if (c->net->endgame) {                                     /* an exact table, when the board is one of its positions */
@@ -2762,6 +2959,8 @@ static int best_move(search_ctx_t *c, board_t b, int depth) {
     int cap = c->net->depth_cap[count_empty(b)];
     if (cap && depth > cap) depth = cap;
     if (heur) return heur_best(c, b, depth, hcut);
+    if (depth == 0 && !c->net->flags && !(c->net->leaf_snake > 0.0) && !(c->net->eg_bonus > 0.0 && c->net->endgame))
+        return best_leaf(c->net, b, real);
     int best = -1;
     double bestv = 0.0;
     for (int d = 0; d < 4; d++) {
